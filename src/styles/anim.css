@@ -1,0 +1,65 @@
+/* FangCode · 动画系统（只动 transform / opacity，全部可关） */
+
+@keyframes charIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes cursorBreath { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+@keyframes msgIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes cardIn { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes popIn { from { opacity: 0; transform: translateY(-4px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes panelOpen { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes toastIn { from { opacity: 0; transform: translateY(10px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes toastOut { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(-6px) scale(0.97); } }
+@keyframes diffLineIn { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes fadeSlideOut { from { opacity: 1; transform: translateY(0); max-height: 200px; } to { opacity: 0; transform: translateY(-12px); max-height: 0; } }
+
+/* 思考：三点脉冲 */
+@keyframes dotPulse { 0%, 80%, 100% { transform: scale(0.6); opacity: 0.45; } 40% { transform: scale(1); opacity: 1; } }
+/* 思考：波形流动 */
+@keyframes waveFlow { 0%, 100% { transform: scaleY(0.25); opacity: 0.5; } 50% { transform: scaleY(1); opacity: 1; } }
+/* 思考：呼吸光晕 */
+@keyframes breathGlow { 0%, 100% { transform: scale(0.96); opacity: 0.65; } 50% { transform: scale(1.04); opacity: 1; } }
+/* 思考：描边进度环 */
+@keyframes ringDraw { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+/* 思考：字级扫光 */
+@keyframes shimmer { 0% { opacity: 0.38; } 35% { opacity: 1; } 70% { opacity: 0.38; } 100% { opacity: 0.38; } }
+/* 思考：星芒帧序列由 JS 驱动（120ms/帧），不靠 CSS */
+.think-glyph.frame-in { animation: glyphPulse 130ms var(--ease-out); }
+@keyframes glyphPulse { from { opacity: 0.45; transform: scale(0.86) rotate(-18deg); } to { opacity: 1; transform: scale(1) rotate(0deg); } }
+
+/* 完成描边勾 */
+@keyframes drawCheck { to { stroke-dashoffset: 0; } }
+/* 不确定进度流光 */
+@keyframes flowBar { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
+/* 骨架屏 */
+@keyframes skeletonShine { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+/* 空态插画极缓浮动 */
+@keyframes floatSlow { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+/* 启动页：Logo 描边绘制 + 名称淡入 */
+@keyframes splashDraw { to { stroke-dashoffset: 0; } }
+@keyframes splashName { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes splashOut { to { opacity: 0; transform: scale(0.98); } }
+/* 子 Agent 从父卡飞出 */
+@keyframes flyOut { from { opacity: 0; transform: translateY(-8px) scale(0.9); } to { opacity: 1; transform: translateY(0) scale(1); } }
+/* 队列完成上滑淡出 */
+@keyframes queueDone { to { opacity: 0; transform: translateY(-10px); } }
+/* 占位/状态呼吸 */
+@keyframes softPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+
+.splash { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: var(--g-850); animation: splashOut var(--d-3) var(--ease-out) 0.62s forwards; }
+.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.splash-name { font-size: var(--fs-16); font-weight: 700; color: var(--g-050); letter-spacing: 1px; animation: splashName var(--d-3) var(--ease-out) 0.3s both; }
+.splash-sub { font-size: 11px; color: var(--g-400); animation: splashName var(--d-3) var(--ease-out) 0.42s both; }
+.splash path.draw { stroke-dasharray: 120; stroke-dashoffset: 120; animation: splashDraw 560ms var(--ease-out) forwards; }
+
+/* 自改生效 FLIP 补间 */
+.flip-anim { transition: transform var(--d-3) var(--spring); }
+
+/* 动效档位：精简（只保留淡入）/ 关 */
+.app[data-motion="lite"] *, .app[data-motion="lite"] *::before, .app[data-motion="lite"] *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 80ms !important; }
+.app[data-motion="lite"] .think-glyph, .app[data-motion="lite"] .wave-think, .app[data-motion="lite"] .dots-think, .app[data-motion="lite"] .breath-think, .app[data-motion="lite"] .ring-think { animation: none !important; }
+.app[data-motion="off"] *, .app[data-motion="off"] *::before, .app[data-motion="off"] *::after { animation: none !important; transition: none !important; }
+.app[data-motion="off"] .cursor-blink { opacity: 0.8; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}

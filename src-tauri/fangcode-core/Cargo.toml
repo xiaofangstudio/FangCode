@@ -1,0 +1,10 @@
+[package]
+name = "fangcode-core"
+version = "2.0.0"
+description = "FangCode 桌面核心：SQLite 账本 + DPAPI 密钥保管"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,67 @@
+// FangCode · 桌面外壳桥（Tauri 2）：SQLite 账本 / DPAPI 密钥 / 状态镜像
+// 纯浏览器环境下所有函数降级为空操作。
+
+type TauriGlobal = { core?: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
+
+export function tauriCore(): TauriGlobal['core'] | null {
+  if (typeof window === 'undefined') return null;
+  const t = (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__;
+  return t?.core?.invoke ? t.core : null;
+}
+
+export function isTauri(): boolean {
+  return tauriCore() !== null;
+}
+
+export async function nativeInvoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const core = tauriCore();
+  if (!core) throw new Error('不在桌面外壳中');
+  return core.invoke<T>(cmd, args ?? {});
+}
+
+let saveTimer: number | undefined;
+let pendingJson = '';
+let saving = false;
+
+/** 状态镜像到 SQLite（900ms 去抖；失败静默，不阻塞界面） */
+export function nativeMirrorSave(payload: unknown): void {
+  if (!isTauri()) return;
+  const p = payload as { providers?: { apiKey?: string }[] };
+  const safe = p && Array.isArray(p.providers)
+    ? { ...p, providers: p.providers.map((x) => ({ ...x, apiKey: '' })) }
+    : payload;
+  pendingJson = JSON.stringify(safe);
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => { void flushMirror(); }, 900);
+}
+
+async function flushMirror(): Promise<void> {
+  if (saving || !pendingJson || !isTauri()) return;
+  saving = true;
+  const json = pendingJson;
+  pendingJson = '';
+  try { await nativeInvoke('state_sync', { json }); } catch { /* 下次保存重试 */ }
+  saving = false;
+  if (pendingJson) { saveTimer = window.setTimeout(() => { void flushMirror(); }, 400); }
+}
+
+/** 密钥写入 DPAPI 密钥库 */
+export async function nativeKeyStore(provider: string, key: string): Promise<void> {
+  if (!isTauri() || !key) return;
+  try { await nativeInvoke('key_store', { provider, key }); } catch { /* ignore */ }
+}
+
+export async function nativeKeyGet(provider: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  try { return (await nativeInvoke<string | null>('key_get', { provider })) ?? null; } catch { return null; }
+}
+
+export async function nativeAppInfo(): Promise<Record<string, unknown> | null> {
+  if (!isTauri()) return null;
+  try { return await nativeInvoke<Record<string, unknown>>('app_info'); } catch { return null; }
+}
+
+export async function nativeHeatmap(): Promise<{ usage: { date: string; model: string; tokens: number; cost: number; calls: number }[]; edits: { summary: string; count: number; lastTs: number }[] } | null> {
+  if (!isTauri()) return null;
+  try { return await nativeInvoke('heatmap_query'); } catch { return null; }
+}

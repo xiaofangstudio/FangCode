@@ -1,0 +1,28 @@
+[package]
+name = "fangcode"
+version = "2.0.0"
+description = "FangCode · 小方工作室 AI Agent 运行时"
+edition = "2021"
+
+[workspace]
+members = ["fangcode-core"]
+
+[[bin]]
+name = "fangcode"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fangcode-core = { path = "fangcode-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+

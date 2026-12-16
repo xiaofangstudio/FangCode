@@ -1,0 +1,207 @@
+// FangCode · 技能引擎：注入 / 工具包装 / 后置审查
+import type { SkillDef } from './types';
+
+export const SKILLS: SkillDef[] = [
+  {
+    id: 'surgical-edit', name: '精准编辑', category: 'code',
+    desc: '禁用整文件重写，强制输出最小 unified diff；改前必须命中唯一锚点（行号 + 上下文双校验），锚点不唯一则先搜索定位再动手。',
+    positions: ['wrap', 'post'], tokenCost: 180, conflicts: ['free-refactor'], defaultOn: true, builtin: true,
+    inject: '编辑文件只用 apply_diff 输出最小 unified diff。禁止用 fs_write 整文件重写已有文件。每个 hunk 必须带唯一上下文锚点。',
+  },
+  {
+    id: 'read-before-write', name: '写前必读', category: 'code',
+    desc: '改任何文件前必须读取目标片段，未读则拒写。',
+    positions: ['wrap'], tokenCost: 90, conflicts: ['free-refactor'], defaultOn: true, builtin: true,
+    inject: '修改任何文件前，先用 fs_read 读取目标文件。',
+  },
+  {
+    id: 'impact-scan', name: '影响面扫描', category: 'code',
+    desc: '改公共符号前先全局搜索全部引用，列出受影响点才允许动手。',
+    positions: ['wrap'], tokenCost: 110, conflicts: [], defaultOn: false, builtin: true,
+    inject: '改动 export 的符号前，先用 fs_search 搜索全部引用。',
+  },
+  {
+    id: 'small-steps', name: '小步可回', category: 'code',
+    desc: '单次改动超阈值（默认 120 行）自动拆分，逐步入快照。',
+    positions: ['wrap', 'post'], tokenCost: 80, conflicts: [], defaultOn: true, builtin: true,
+    inject: '单次改动控制在 120 行以内，超过就拆成多次 apply_diff。',
+  },
+  {
+    id: 'dep-audit', name: '依赖审计', category: 'code',
+    desc: '加依赖前查许可（禁 GPL/AGPL）、体积、维护活跃度，不合格直接拦。',
+    positions: ['wrap'], tokenCost: 120, conflicts: [], defaultOn: false, builtin: true,
+    inject: '新增依赖前调用 dep_audit 检查许可与体积。',
+  },
+  {
+    id: 'contract-check', name: '契约核对', category: 'code',
+    desc: '改函数签名前对比所有调用方，不兼容则要求同步改。',
+    positions: ['wrap'], tokenCost: 100, conflicts: [], defaultOn: false, builtin: true,
+    inject: '修改函数签名前先 fs_search 全部调用方。',
+  },
+  {
+    id: 'test-first', name: '测试先行', category: 'code',
+    desc: '改逻辑前先跑相关测试，改后必须复跑。',
+    positions: ['post'], tokenCost: 90, conflicts: [], defaultOn: false, builtin: true,
+    inject: '改逻辑前先运行现有测试，改后复跑并报告结果。',
+  },
+  {
+    id: 'perf-budget', name: '性能预算', category: 'code',
+    desc: '关键路径改动后跑基准，退化超阈值则回退。',
+    positions: ['post'], tokenCost: 100, conflicts: [], defaultOn: false, builtin: true,
+    inject: '关键路径改动后跑基准并给出前后对比。',
+  },
+  {
+    id: 'zh-style', name: '中文风格', category: 'writing',
+    desc: '术语统一、去翻译腔、禁 emoji、数字与单位规范。',
+    positions: ['inject', 'post'], tokenCost: 80, conflicts: [], defaultOn: false, builtin: true,
+    inject: '回复使用自然中文：术语前后统一，去翻译腔，不使用 emoji，数字与单位之间留空格，中文标点。',
+  },
+  {
+    id: 'outline-first', name: '结构先行', category: 'writing',
+    desc: '长文先出大纲获确认，再逐节展开。',
+    positions: ['inject', 'post'], tokenCost: 60, conflicts: [], defaultOn: false, builtin: true,
+    inject: '超过 800 字的长文先给大纲（用标题列出各节），确认后再展开。',
+  },
+  {
+    id: 'decision-matrix', name: '决策分析', category: 'life',
+    desc: '多方案必须给加权对比表与明确推荐，不许和稀泥。',
+    positions: ['inject', 'post'], tokenCost: 80, conflicts: [], defaultOn: false, builtin: true,
+    inject: '多方案对比必须给加权矩阵表格与一个明确推荐。',
+  },
+  {
+    id: 'learning-path', name: '学习路线', category: 'life',
+    desc: '先摸底再定路径，输出可检验的阶段目标。',
+    positions: ['inject'], tokenCost: 70, conflicts: [], defaultOn: false, builtin: true,
+    inject: '学习类回答先摸底（基础 / 目标 / 时间），再给分阶段路径与检验点。',
+  },
+  {
+    id: 'schedule-plan', name: '日程规划', category: 'life',
+    desc: '按真实时间块排，冲突显式指出。',
+    positions: ['inject'], tokenCost: 70, conflicts: [], defaultOn: false, builtin: true,
+    inject: '日程按真实时间块安排，显式指出冲突与缓冲时间。',
+  },
+  {
+    id: 'explore-first', name: '先看目录', category: 'code',
+    desc: '首次任务先列目录与关键文件，再动手。',
+    positions: ['inject', 'wrap'], tokenCost: 50, conflicts: [], defaultOn: false, builtin: true,
+    inject: '首次任务先用 fs_list 列出目录与关键文件，再动手。',
+  },
+  {
+    id: 'free-refactor', name: '自由重构', category: 'code',
+    desc: '允许整文件重写与顺手整理（与精准编辑互斥）。',
+    positions: ['inject'], tokenCost: 40, conflicts: ['surgical-edit', 'read-before-write'], defaultOn: false, builtin: true,
+    inject: '本次允许整文件重写与顺手整理。',
+  },
+];
+
+export const SKILL_MAP: Record<string, SkillDef> = Object.fromEntries(SKILLS.map((s) => [s.id, s]));
+
+/** 读集：本会话已读文件的行区间（用于 read-before-write） */
+export interface SkillRuntimeCtx {
+  readFiles: Map<string, Set<number>>;
+  searchedSymbols: Set<string>;
+  editedFiles: string[];
+  testsRanAfterEdit: boolean;
+  editLinesTotal: number;
+  skillOn: (id: string) => boolean;
+  maxLinesPerStep: number;
+}
+
+export function createSkillCtx(): SkillRuntimeCtx {
+  return { readFiles: new Map(), searchedSymbols: new Set(), editedFiles: [], testsRanAfterEdit: true, editLinesTotal: 0, skillOn: () => true, maxLinesPerStep: 120 };
+}
+
+export interface GuardResult { block: boolean; reason?: string; hint?: string }
+
+/** 工具包装拦截：在工具执行前调用 */
+export function runSkillWrappers(tool: string, args: Record<string, unknown>, ctx: SkillRuntimeCtx): GuardResult {
+  const path = String(args.path ?? '');
+  const read = ctx.readFiles.get(path);
+
+  if (tool === 'fs_write' && args.mode !== 'create') {
+    if (ctx.skillOn('surgical-edit')) {
+      return {
+        block: true,
+        reason: '精准编辑（surgical-edit）拦截了整文件重写：已有文件禁止用 fs_write 覆盖。',
+        hint: '改用 apply_diff 输出最小 unified diff：{"path":"...","hunks":[{"start":行号,"lines":["上下文","-旧行","+新行"]}]}',
+      };
+    }
+  }
+  if (tool === 'fs_write' && args.mode !== 'create' && ctx.skillOn('read-before-write') && !read?.size) {
+    return { block: true, reason: '写前必读（read-before-write）：尚未用 fs_read 读取目标文件，拒写。', hint: '先调用 fs_read 读取该文件。' };
+  }
+  if ((tool === 'fs_write' || tool === 'apply_diff') && ctx.skillOn('read-before-write') && !read?.size) {
+    return { block: true, reason: `写前必读（read-before-write）：尚未用 fs_read 读取 ${path || '目标文件'}，拒写。`, hint: '先调用 fs_read 读取该文件。' };
+  }
+  if (tool === 'apply_diff') {
+    const hunks = Array.isArray(args.hunks) ? (args.hunks as { start: number; lines: string[] }[]) : [];
+    let changed = 0;
+    let touchesExport = '';
+    let touchesSignature = '';
+    for (const h of hunks) {
+      for (const ln of h.lines ?? []) {
+        if (ln.startsWith('+') || ln.startsWith('-')) changed++;
+        const raw = ln.replace(/^[+\- ]/, '');
+        const mExp = raw.match(/export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class|let|interface|type)\s+([A-Za-z0-9_$]+)/);
+        if (mExp && ln.startsWith('-')) touchesExport = mExp[1];
+        const mSig = raw.match(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/);
+        if (mSig && ln.startsWith('-')) touchesSignature = mSig[1];
+      }
+    }
+    if (ctx.skillOn('small-steps') && changed > ctx.maxLinesPerStep) {
+      return { block: true, reason: `小步可回（small-steps）：本次改动 ${changed} 行，超过阈值 ${ctx.maxLinesPerStep} 行，已自动拦下要求拆分。`, hint: '拆成多次 apply_diff，每次不超过 120 行。' };
+    }
+    if (ctx.skillOn('impact-scan') && touchesExport && !ctx.searchedSymbols.has(touchesExport)) {
+      return { block: true, reason: `影响面扫描（impact-scan）：改动公共符号 ${touchesExport} 前未做全局引用搜索。`, hint: `先调用 fs_search({"query":"${touchesExport}"}) 列出受影响点。` };
+    }
+    if (ctx.skillOn('contract-check') && touchesSignature && !ctx.searchedSymbols.has(touchesSignature)) {
+      return { block: true, reason: `契约核对（contract-check）：修改函数签名 ${touchesSignature} 前未搜索全部调用方。`, hint: `先调用 fs_search({"query":"${touchesSignature}"}) 列出调用方。` };
+    }
+    if (read?.size) {
+      for (const h of hunks) {
+        const end = h.start + (h.lines?.length ?? 0);
+        let touched = false;
+        for (let i = h.start; i <= end; i++) if (read.has(i)) touched = true;
+        if (!touched && hunks.length) {
+          return { block: true, reason: `read-before-write：hunk 起始行 ${h.start} 不在已读取范围内（已读 ${Math.min(...read)}–${Math.max(...read)} 行）。`, hint: '先用 fs_read 读取对应行区间。' };
+        }
+      }
+    }
+  }
+  return { block: false };
+}
+
+export interface PostReview { ok: boolean; warnings: string[] }
+
+/** 后置审查：生成后校验，不合格退回重做（这里只给警告与退回原因，由引擎决定是否打回） */
+export function runPostChecks(tool: string, args: Record<string, unknown>, result: string, ctx: SkillRuntimeCtx): PostReview {
+  const warnings: string[] = [];
+  if (tool === 'apply_diff') {
+    const hunks = Array.isArray(args.hunks) ? (args.hunks as { lines: string[] }[]) : [];
+    const changed = hunks.reduce((n, h) => n + (h.lines ?? []).filter((l) => l.startsWith('+') || l.startsWith('-')).length, 0);
+    if (changed === 0) warnings.push('diff 没有任何增删行。');
+    ctx.editedFiles.push(String(args.path ?? ''));
+    ctx.testsRanAfterEdit = false;
+  }
+  if (tool === 'fs_write') {
+    ctx.editedFiles.push(String(args.path ?? ''));
+    ctx.testsRanAfterEdit = false;
+  }
+  if (tool === 'run_tests') {
+    ctx.testsRanAfterEdit = true;
+  }
+  if (ctx.skillOn('test-first') && (tool === 'apply_diff' || tool === 'fs_write') && result.startsWith('{"ok":true')) {
+    // 提示下一步
+  }
+  return { ok: warnings.length === 0, warnings };
+}
+
+export function conflictPairs(enabled: Set<string>): [SkillDef, SkillDef][] {
+  const out: [SkillDef, SkillDef][] = [];
+  for (const id of enabled) {
+    const s = SKILL_MAP[id];
+    if (!s) continue;
+    for (const c of s.conflicts) if (enabled.has(c) && id < c) out.push([s, SKILL_MAP[c]]);
+  }
+  return out;
+}
