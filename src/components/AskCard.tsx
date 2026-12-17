@@ -16,7 +16,10 @@ export function AskCard({ ask }: { ask: AskRecord }) {
   const missing = qs.filter((q) => {
     if (!q.required) return false;
     const a = answers[q.id];
-    if (q.type === 'multi') return !Array.isArray(a) || a.length === 0;
+    if (q.type === 'multi') {
+      if (otherOn[q.id]) return !(otherText[q.id] ?? '').trim();
+      return !Array.isArray(a) || a.length === 0;
+    }
     if (q.type === 'single' && otherOn[q.id]) return !(otherText[q.id] ?? '').trim();
     return !a || (typeof a === 'string' && !a.trim());
   });
@@ -57,7 +60,17 @@ export function AskCard({ ask }: { ask: AskRecord }) {
   const submit = async () => {
     if (missing.length || sending) return;
     const finalAnswers: Record<string, string | string[]> = { ...answers };
-    for (const q of qs) if (otherOn[q.id]) finalAnswers[q.id] = otherText[q.id] ?? '';
+    for (const q of qs) {
+      if (!otherOn[q.id]) continue;
+      const extra = (otherText[q.id] ?? '').trim();
+      if (q.type === 'multi') {
+        const base = Array.isArray(finalAnswers[q.id]) ? [...(finalAnswers[q.id] as string[])] : [];
+        if (extra && !base.includes(extra)) base.push(extra);
+        finalAnswers[q.id] = base;
+      } else {
+        finalAnswers[q.id] = extra;
+      }
+    }
     setSending(true);
     await answerAsk(ask.id, finalAnswers, supplement.trim());
     setSending(false);
@@ -113,7 +126,11 @@ export function AskCard({ ask }: { ask: AskRecord }) {
                 })}
                 {q.allow_other !== false && (
                   <>
-                    <div className={`ask-opt ${otherOn[q.id] ? 'sel' : ''}`} onClick={() => { setOtherOn((p) => ({ ...p, [q.id]: !p[q.id] })); if (q.type === 'single') setAnswers((p) => ({ ...p, [q.id]: otherText[q.id] ?? '' })); }}>
+                    <div className={`ask-opt ${otherOn[q.id] ? 'sel' : ''}`} onClick={() => {
+                      const next = !otherOn[q.id];
+                      setOtherOn((p) => ({ ...p, [q.id]: next }));
+                      if (q.type === 'single') setAnswers((p) => ({ ...p, [q.id]: next ? (otherText[q.id] ?? '') : '' }));
+                    }}>
                       <span className={`ask-radio ${q.type === 'multi' ? 'sq' : ''}`} />
                       <div><div className="ask-opt-title">更多（自行填写）</div><div className="ask-opt-desc">选中后原地展开输入框，填的内容与预置选项同权</div></div>
                     </div>

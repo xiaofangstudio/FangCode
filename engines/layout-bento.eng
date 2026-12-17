@@ -1,0 +1,21 @@
+{
+  "format": "fangcode.engine/1",
+  "id": "layout-bento",
+  "name": "布局引擎",
+  "version": "1.0.0",
+  "category": "layout",
+  "desc": "Bento 网格、卡片排布、仪表盘与落地页区块的布局范式，含响应式断点与留白节奏。",
+  "keywords": ["布局", "排版布局", "网格", "bento", "卡片布局", "仪表盘", "落地页", "响应式", "栅格", "layout", "grid", "dashboard"],
+  "triggers": ["排一个 Bento 网格", "做一个落地页布局", "卡片怎么摆", "响应式怎么断点", "仪表盘排布"],
+  "when": "新页面骨架、卡片区、功能展示区、后台仪表盘排版时。",
+  "avoid": "已有明确布局约束时只修局部间距，不要推翻重来。",
+  "prompt": "做法要求：\n1. 先定容器宽度与间距尺度（4/8/12/16/24/32/48），整页只用一套节奏。\n2. Bento 用 CSS Grid：桌面 12 列或 4 列，卡片跨列形成大小对比，主卡占 2×2；移动端收成单列或两列。\n3. 卡片圆角与内边距成比例（圆角 16–24px，内边距 20–24px），同组卡片对齐基线。\n4. 响应式断点用 640 / 960 / 1200px，移动优先；用 minmax() + auto-fit 减少断点。\n5. 留白优先靠 gap，不靠给子元素加 margin；标题区与内容区间距大于卡片间距。\n6. 避免内容溢出：长标题两行截断，卡片最小高度而非固定高度。",
+  "examples": [
+    {
+      "title": "Bento 网格",
+      "file": "bento.css",
+      "lang": "css",
+      "code": ".bento {\n  display: grid; gap: 16px;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  grid-auto-rows: minmax(150px, auto);\n}\n.bento > * {\n  border-radius: 20px; padding: 22px;\n  background: #f4f6f9; border: 1px solid #e5e9ef;\n  min-width: 0; overflow: hidden;\n}\n.bento .hero { grid-column: span 2; grid-row: span 2; }\n.bento .wide { grid-column: span 2; }\n@media (max-width: 960px) {\n  .bento { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n}\n@media (max-width: 600px) {\n  .bento { grid-template-columns: 1fr; }\n  .bento .hero, .bento .wide { grid-column: auto; grid-row: auto; }\n}"
+    }
+  ]
+}

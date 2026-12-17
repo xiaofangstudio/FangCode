@@ -2,8 +2,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../core/store';
 import { Icon } from './Icon';
-import { refreshBalance, pullFreeModels, switchModel } from '../core/models';
+import { refreshBalance, pullFreeModels, switchModel, syncCatalog } from '../core/models';
 import { proposeSelfMod } from '../core/selfmod';
+import { useWorkspace } from '../core/workspace';
+import { openLocalFolderAsWorkspace, leaveWorkspaceProject } from '../core/project';
 
 interface Cmd { id: string; title: string; hint?: string; icon: string; run: () => void }
 
@@ -19,29 +21,44 @@ export function CommandPalette() {
       { id: 'new', title: '新建会话', icon: 'plus', run: () => useApp.getState().newSession() },
       { id: 'p-sessions', title: '打开面板：会话', icon: 'chat', run: () => useApp.getState().setPanel('sessions') },
       { id: 'p-models', title: '打开面板：模型与供应商', icon: 'model', run: () => useApp.getState().setPanel('models') },
+      { id: 'p-engines', title: '打开面板：引擎库', icon: 'sparkles', run: () => useApp.getState().setPanel('engines') },
       { id: 'p-skills', title: '打开面板：专业技能', icon: 'skills', run: () => useApp.getState().setPanel('skills') },
-      { id: 'p-agents', title: '打开面板：多智能体与集群', icon: 'agents', run: () => useApp.getState().setPanel('agents') },
+      { id: 'p-agents', title: '打开面板：集群', icon: 'agents', run: () => useApp.getState().setPanel('agents') },
       { id: 'p-heat', title: '打开面板：AI 热力图', icon: 'heatmap', run: () => useApp.getState().setPanel('heatmap') },
       { id: 'p-settings', title: '打开面板：设置', icon: 'settings', run: () => useApp.getState().setPanel('settings') },
       { id: 'p-glossary', title: '打开面板：专业术语库', icon: 'glossary', run: () => useApp.getState().setPanel('glossary') },
-      { id: 'p-assets', title: '打开面板：人格与素材', icon: 'assets', run: () => useApp.getState().setPanel('assets') },
+      { id: 'p-assets', title: '打开面板：AI 人格', icon: 'assets', run: () => useApp.getState().setPanel('assets') },
       { id: 'r-intro', title: '右栏：自省', icon: 'eye', run: () => useApp.getState().setRightTab('introspect') },
       { id: 'r-self', title: '右栏：自改', icon: 'palette', run: () => useApp.getState().setRightTab('selfmod') },
       { id: 'r-audit', title: '右栏：审计', icon: 'list', run: () => useApp.getState().setRightTab('audit') },
       { id: 'r-art', title: '右栏：产物', icon: 'box', run: () => useApp.getState().setRightTab('artifacts') },
       { id: 't-left', title: s.layout.leftVisible ? '收起左栏' : '展开左栏', icon: 'panel-left', run: () => useApp.getState().setLayout({ leftVisible: !useApp.getState().layout.leftVisible }) },
       { id: 't-right', title: s.layout.rightVisible ? '收起右栏' : '展开右栏', icon: 'panel-right', run: () => useApp.getState().setLayout({ rightVisible: !useApp.getState().layout.rightVisible }) },
+      { id: 'deck-toggle', title: '侧边页：查看器 / 无限画布', icon: 'layers', run: () => useWorkspace.getState().toggleDeck() },
+      { id: 'theme', title: s.settings.themeMode === 'dark' ? '切换到浅色模式' : '切换到深色模式', icon: 'sun', run: () => useApp.getState().setSettings({ themeMode: useApp.getState().settings.themeMode === 'dark' ? 'light' : 'dark' }) },
+      { id: 'scope-pick', title: '项目：选择本地文件夹作为工作区', icon: 'folder', run: () => void openLocalFolderAsWorkspace() },
+      { id: 'scope-leave', title: '项目：回到「此计算机」', icon: 'monitor', run: () => { if (useApp.getState().workspaceRoot) leaveWorkspaceProject(); else useApp.getState().toast('当前已在「此计算机」', 'info'); } },
+      { id: 'acc-readonly', title: '访问权限：只读访问（拒绝写入与命令）', icon: 'lock', run: () => { useApp.getState().setSettings({ accessPermission: 'readonly' }); useApp.getState().toast('访问权限：只读访问', 'ok'); } },
+      { id: 'acc-ask', title: '访问权限：询问后修改', icon: 'shield', run: () => { useApp.getState().setSettings({ accessPermission: 'ask' }); useApp.getState().toast('访问权限：询问后修改', 'ok'); } },
+      { id: 'acc-full', title: '访问权限：完全访问（直接写入与执行）', icon: 'unlock', run: () => { useApp.getState().setSettings({ accessPermission: 'full' }); useApp.getState().toast('访问权限：完全访问', 'warn'); } },
+      { id: 'fast-toggle', title: s.settings.fastMode ? '关闭高速模式（×2 速度）' : '开启高速模式（×2 速度 · 用量增加）', icon: 'zap', run: () => { const next = !useApp.getState().settings.fastMode; useApp.getState().setSettings({ fastMode: next }); useApp.getState().toast(next ? '高速模式已开启：速度约 ×2，用量增加' : '高速模式已关闭', next ? 'warn' : 'ok'); } },
+      { id: 'pin-active', title: s.sessions.find((x) => x.id === s.activeSessionId)?.pinned ? '取消置顶当前会话' : '置顶当前会话', icon: 'pin', run: () => useApp.getState().togglePinSession(useApp.getState().activeSessionId) },
       { id: 'm-mock', title: '切换模型：Fang 模拟（离线全链路）', icon: 'model', run: () => switchModel('mock', 'mock-fang') },
-      { id: 'm-deepseek', title: '切换模型：DeepSeek V3', icon: 'model', run: () => switchModel('deepseek', 'deepseek-chat') },
-      { id: 'm-r1', title: '切换模型：DeepSeek R1', icon: 'model', run: () => switchModel('deepseek', 'deepseek-reasoner') },
-      { id: 'm-gpt', title: '切换模型：GPT-4o mini', icon: 'model', run: () => switchModel('openai', 'gpt-4o-mini') },
-      { id: 'm-claude', title: '切换模型：Claude Sonnet 4', icon: 'model', run: () => switchModel('anthropic', 'claude-sonnet-4-20250514') },
+      { id: 'm-deepseek', title: '切换模型：DeepSeek V4.1 Flash', icon: 'model', run: () => switchModel('deepseek', 'deepseek-flash') },
+      { id: 'm-gpt', title: '切换模型：GPT-6.3 Astra', icon: 'model', run: () => switchModel('openai', 'gpt-6.3-astra') },
+      { id: 'm-claude', title: '切换模型：Claude Fable 5.2', icon: 'model', run: () => switchModel('anthropic', 'claude-fable-5-2') },
+      { id: 'm-gemini', title: '切换模型：Gemini 4 Neon', icon: 'model', run: () => switchModel('google', 'gemini-4-neon') },
+      { id: 'm-glm', title: '切换模型：智谱 GLM-5.4', icon: 'model', run: () => switchModel('zhipu', 'glm-5.4') },
+      { id: 'sync-cat', title: '联网同步模型目录', icon: 'refresh', run: () => void syncCatalog(true, true) },
       { id: 'free', title: '拉取 OpenRouter 免费模型', icon: 'download', run: () => void pullFreeModels() },
       { id: 'bal', title: '刷新余额', icon: 'refresh', run: () => void refreshBalance() },
-      { id: 'tier-min', title: '思考档位：极简（≤512 tok）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'minimal', thinkingTokenLimit: 512 }) },
-      { id: 'tier-std', title: '思考档位：标准（≤2k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'standard', thinkingTokenLimit: 2000 }) },
-      { id: 'tier-deep', title: '思考档位：深度（≤8k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'deep', thinkingTokenLimit: 8000 }) },
-      { id: 'tier-unl', title: '思考档位：不限（仍受时长闸）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'unlimited' }) },
+      { id: 'tier-min', title: '思考档位：轻度（≤512 tok）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'minimal', thinkingTokenLimit: 512, autoTier: false }) },
+      { id: 'tier-std', title: '思考档位：中（≤2k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'standard', thinkingTokenLimit: 2000, autoTier: false }) },
+      { id: 'tier-deep', title: '思考档位：高（≤8k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'deep', thinkingTokenLimit: 8000, autoTier: false }) },
+      { id: 'tier-unl', title: '思考档位：极高（不限 token，仍受时长闸）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'unlimited', thinkingTokenLimit: 0, autoTier: false }) },
+      { id: 'tier-max', title: '思考档位：最高（不限 token，仍受时长闸）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'max', thinkingTokenLimit: 0, autoTier: false }) },
+      { id: 'tier-ultra', title: '思考档位：Ultra（星轨流光 · 不限 token）', icon: 'zap', run: () => useApp.getState().setSettings({ thinkingTier: 'ultra', thinkingTokenLimit: 0, autoTier: false }) },
+      { id: 'v-codex', title: '思考动画变体：Codex 星轨（默认）', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'codex' }) },
       { id: 'v-star', title: '思考动画变体：星芒（CC 同款）', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'star' }) },
       { id: 'v-dots', title: '思考动画变体：三点脉冲', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'dots' }) },
       { id: 'v-wave', title: '思考动画变体：波形流动', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'wave' }) },
@@ -49,7 +66,7 @@ export function CommandPalette() {
       { id: 'v-ring', title: '思考动画变体：描边进度环', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'ring' }) },
       { id: 'motion-off', title: '动效档位：关', icon: 'zap', run: () => useApp.getState().setSettings({ motionLevel: 'off' }) },
       { id: 'motion-full', title: '动效档位：完整', icon: 'zap', run: () => useApp.getState().setSettings({ motionLevel: 'full' }) },
-      { id: 'persona', title: s.settings.personaEnabled ? '关闭人格形象' : '开启人格形象', icon: 'sparkles', run: () => useApp.getState().setSettings({ personaEnabled: !useApp.getState().settings.personaEnabled }) },
+      { id: 'p-persona', title: '打开面板：AI 人格（按厂商自动识别）', icon: 'sparkles', run: () => useApp.getState().setPanel('assets') },
       { id: 'perm', title: '自改权限切换：只读 → 提案 → 直接', icon: 'shield', run: () => { const p = useApp.getState().settings.selfModPermission; useApp.getState().setSettings({ selfModPermission: p === 'readonly' ? 'propose' : p === 'propose' ? 'direct' : 'readonly' }); } },
       { id: 'reset-tok', title: '重置外观令牌', icon: 'rotate-ccw', run: () => proposeSelfMod({ kind: 'tokens', title: '重置全部外观令牌', payload: { signal: '#4a98f0', radiusScale: 1, density: 1, fontScale: 1, motionMs: 1 } }, '用户') },
     ];

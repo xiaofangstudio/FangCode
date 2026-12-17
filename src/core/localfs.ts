@@ -112,6 +112,36 @@ export async function pickLocalFile(): Promise<string | null> {
   return (await nativeInvoke<string | null>('pick_file')) ?? null;
 }
 
+export async function pickLocalFolder(): Promise<string | null> {
+  if (!isTauri()) throw new Error('仅桌面版支持打开本地文件夹作为工作区');
+  return (await nativeInvoke<string | null>('pick_folder')) ?? null;
+}
+
+export async function scanWorkspaceFolder(root: string): Promise<{ root: string; files: { path: string; content: string }[]; count: number; truncated: boolean }> {
+  return await nativeInvoke('scan_workspace', { root });
+}
+
+export async function writeWorkspaceFile(root: string, path: string, content: string): Promise<string> {
+  return await nativeInvoke<string>('write_workspace_file', { root, path, content });
+}
+
+/** 桌面版：把图片等二进制内容写到项目内相对路径（base64 不含 data: 前缀） */
+export async function writeWorkspaceBinary(root: string, path: string, dataBase64: string): Promise<string> {
+  if (!isTauri()) throw new Error('仅桌面版支持把图片写入项目文件夹（浏览器预览只保留对话产物）');
+  return await nativeInvoke<string>('write_workspace_binary', { root, path, dataBase64 });
+}
+
+/** 桌面版：把内置技能（dance/sound）的脚本、参考文档与默认 BGM 释放到 <项目>/.fangcode/skills/<id>/ */
+export async function extractBuiltinSkill(skill: string, root: string): Promise<{ dir: string; count: number; files: string[] }> {
+  if (!isTauri()) throw new Error('仅桌面版支持释放内置技能文件（浏览器预览可用 skill_resource 读取文本资源）');
+  return await nativeInvoke('extract_builtin_skill', { skill, root });
+}
+
+export async function runShellCommand(cmd: string, cwd?: string): Promise<{ code: number; stdout: string; stderr: string; cwd: string }> {
+  if (!isTauri()) throw new Error('浏览器运行时禁止执行命令；桌面版可执行白名单终端命令');
+  return await nativeInvoke('run_shell', { cmd, cwd: cwd || null });
+}
+
 export function fmtBytes(n: number): string {
   if (!n || n < 0) return '0 B';
   if (n < 1024) return `${n} B`;

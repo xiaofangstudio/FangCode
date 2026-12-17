@@ -1,12 +1,14 @@
 // FangCode · 编排核心：流式 → 思考双闸 → 工具调用（技能拦截）→ 结果回填 → 再流
-import { useApp, uid } from './store';
+import { useApp, uid, type AppState } from './store';
 import { BASE_BLOCKS, SCENE_BLOCKS, SCENES, assemblePrompt, tokensOf, LIBRARY } from './prompts';
 import { SKILLS, SKILL_MAP, createSkillCtx, runSkillWrappers, runPostChecks } from './skills';
-import { buildPersonaPrompt, PERSONA_PACKS } from './persona';
+import { buildPersonaPrompt } from './persona';
 import { chatStream, type ChatMsg } from './provider';
 import { TOOL_MAP, toolSchemas } from './tools';
-import { estimateCost, detectVendor } from './catalog';
-import type { Message, Session, ToolCall } from './types';
+import { estimateCost, detectVendor, SNAPSHOT_MODELS, allCatalogModels, VENDORS } from './catalog';
+import { matchEngines, buildEnginePrompt, type EngineHit } from './engines';
+import { openCodeModelInfo, ensureOpenCodeProvider } from './opencode';
+import type { Message, ProviderConfig, Session, ToolCall } from './types';
 
 let abortCtl: AbortController | null = null;
 let abortReason: 'user' | 'token' | 'time' | 'timeout' | null = null;
@@ -33,6 +35,50 @@ export function resolveSkills(): Set<string> {
   return out;
 }
 
+/** 当前会话生效的技能集合（会话 > 项目 > 全局 > 默认），并按用户本轮输入自动临时启用带 triggers 的内置技能 */
+export function resolveSkillsForText(userText = '', s: AppState = useApp.getState()): Set<string> {
+  const out = new Set<string>();
+  for (const k of SKILLS) if (k.defaultOn) out.add(k.id);
+  const apply = (map: Record<string, 'on' | 'off'> | undefined) => {
+    if (!map) return;
+    for (const [id, v] of Object.entries(map)) { if (v === 'on') out.add(id); else out.delete(id); }
+  };
+  apply(s.skillGlobal);
+  apply(s.skillProject[s.project]);
+  apply(s.skillSession[s.activeSessionId]);
+  const low = userText.toLowerCase();
+  if (low.trim()) {
+    for (const k of SKILLS) {
+      if (!k.triggers?.length || out.has(k.id)) continue;
+      if (!k.triggers.some((t) => low.includes(t.toLowerCase()))) continue;
+      const explicitOff = s.skillSession[s.activeSessionId]?.[k.id] === 'off' || s.skillProject[s.project]?.[k.id] === 'off' || s.skillGlobal[k.id] === 'off';
+      if (!explicitOff) out.add(k.id);
+    }
+  }
+  return out;
+}
+
+/** 需要访问权限确认的工具（会改动项目文件、执行命令或改动应用自身） */
+const MUTATING_TOOLS = new Set(['fs_write', 'apply_diff', 'shell_exec', 'propose_selfmod', 'engine_create', 'clipboard_write', 'skill_extract']);
+
+function waitAccessConfirm(tool: string, args: Record<string, any>): Promise<boolean> {
+  return new Promise((resolve) => {
+    const preview = tool === 'fs_write' || tool === 'apply_diff' ? String(args.path ?? '')
+      : tool === 'shell_exec' ? String(args.cmd ?? '')
+      : tool === 'propose_selfmod' ? String(args.title ?? '')
+      : tool === 'skill_extract' ? `释放内置技能 ${String(args.skill ?? '')} 到 .fangcode/skills/`
+      : tool === 'engine_create' ? `写入引擎 ${String(args.id ?? args.name ?? '')}`
+      : tool === 'image_generate' ? `生图 ${String(args.name ?? 'image')} → 写入项目 ${String(args.output_path ?? '')}`
+      : '';
+    useApp.getState().setConfirm({
+      title: `访问权限请求：${tool}`,
+      body: `当前访问权限为「询问后修改」。\nAI 请求执行「${tool}」${preview ? `：\n${preview}` : ''}\n\n允许本次操作吗？取消后本次工具调用会被拦截，AI 不会重试。`,
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
 /** 按任务自动选档：改动 <20 行 → 极简；提到架构/设计 → 深度 */
 export function autoTier(text: string): 'minimal' | 'standard' | 'deep' {
   if (/架构|设计|重构|系统性|方案对比|深入|为什么/.test(text)) return 'deep';
@@ -55,16 +101,16 @@ function selectSceneBlocks(text: string): string[] {
 }
 
 /** 组装系统提示词（四层拼装：全局 → 场景 → 技能注入 → 项目 / 会话覆盖） */
-export function buildSystemPrompt(userText: string, session: Session): { text: string; sections: ReturnType<typeof assemblePrompt>['sections']; blockIds: string[]; sceneName: string } {
+export function buildSystemPrompt(userText: string, session: Session, vendorOverride?: string): { text: string; sections: ReturnType<typeof assemblePrompt>['sections']; blockIds: string[]; sceneName: string } {
   const s = useApp.getState();
-  const activeSkills = resolveSkills();
+  const activeSkills = resolveSkillsForText(userText, s);
   const skillInjections = SKILLS.filter((k) => activeSkills.has(k.id)).map((k) => ({ id: k.id, name: k.name, text: s.promptOverrides[`skill:${k.id}`] ?? k.inject ?? '' })).filter((x) => x.text.trim());
   const sceneBlocks = selectSceneBlocks(userText);
   const blockIds = [...BASE_BLOCKS.map((b) => b.id), ...sceneBlocks];
   const matchedScene = SCENES.find((sc) => sc.blocks[0] === sceneBlocks[0])?.name ?? '通用';
   // 提示词库按场景自动选装（ui/ 相关），上限 6000 token
   const libItems = LIBRARY.filter((l) => (sceneBlocks.includes('code-frontend') || sceneBlocks.includes('code-locate') ? l.category === 'ui' || l.category === 'meta' : l.category === 'meta'));
-  let libBudget = 2200;
+  let libBudget = 2600;
   const libText: string[] = [];
   for (const it of libItems) {
     const tok = tokensOf(it.body) + 10;
@@ -72,17 +118,14 @@ export function buildSystemPrompt(userText: string, session: Session): { text: s
     libBudget -= tok;
     libText.push(`### ${it.title}\n${it.body}`);
   }
-  let persona = '';
-  if (s.settings.personaEnabled) {
-    const vendor = s.settings.personaVendor !== 'custom' ? s.settings.personaVendor : detectVendor(s.activeModel, s.providers.find((p) => p.id === s.activeProviderId)?.name ?? '', s.activeProviderId);
-    persona = buildPersonaPrompt(s.settings.personaImport?.persona ? 'custom' : vendor, s.settings.personaStrength);
-    if (s.settings.personaImport?.persona) persona += `\n自定义人格：${s.settings.personaImport.persona}`;
-    if (packExists(vendor) === false) persona = buildPersonaPrompt('custom', s.settings.personaStrength);
-  }
+  // AI 人格固定跟随本条回复所用 API / 模型所属厂商，不再全局共用一套人格
+  const activeProvider = s.providers.find((p) => p.id === s.activeProviderId);
+  const replyVendor = vendorOverride || detectVendor(s.activeModel, activeProvider?.name ?? '', s.activeProviderId);
+  const persona = buildPersonaPrompt(replyVendor, 'medium');
   const overridden = blockIds.map((id) => s.promptOverrides[id] ?? [...BASE_BLOCKS, ...SCENE_BLOCKS].find((b) => b.id === id)?.body ?? '');
   const sceneId = SCENES.find((sc) => sc.blocks[0] === sceneBlocks[0])?.id;
   const assembled = assemblePrompt({
-    blockIds: [],
+    blockIds,
     sceneId,
     skillInjections,
     projectPrompt: session.projectOverride,
@@ -90,16 +133,21 @@ export function buildSystemPrompt(userText: string, session: Session): { text: s
     persona,
     extra: libText.length ? `【规格库·按场景选装】\n${libText.join('\n\n')}` : undefined,
   });
-  // 覆盖后的板块正文替换默认正文
+  // 覆盖后的板块正文替换默认正文（顺序与 blockIds 一致，base/scene 板块均生效）
   let idx = 0;
   for (const sec of assembled.sections) {
-    if (sec.layer === 'base' && idx < overridden.length) { sec.body = overridden[idx]; idx++; }
+    if ((sec.layer === 'base' || sec.layer === 'scene') && idx < overridden.length) { sec.body = overridden[idx]; sec.tokens = tokensOf(sec.body); idx++; }
   }
   assembled.text = assembled.sections.map((x) => `## ${x.title}\n${x.body}`).join('\n\n');
+  // 引擎命中：按用户这句话匹配 .eng，并把扩展提示词 + 示例代码注入系统提示词
+  if (s.settings.engineEnabled) {
+    const hits = matchEngines(userText, 2);
+    const engText = buildEnginePrompt(hits);
+    if (engText) assembled.text += `\n\n${engText}`;
+  }
   return { text: assembled.text, sections: assembled.sections, blockIds, sceneName: matchedScene };
 }
 
-function packExists(v: string) { return Boolean(PERSONA_PACKS[v]); }
 
 function sessionToChatMsgs(session: Session, system: string): ChatMsg[] {
   const msgs: ChatMsg[] = [{ role: 'system', content: system }];
@@ -132,10 +180,39 @@ export async function sendMessage(text: string, opts?: { silent?: boolean }): Pr
   useApp.getState().pushMessage(sid, userMsg);
   // 自动标题 + 清除附件
   const sess = useApp.getState().sessions.find((x) => x.id === sid);
-  if (sess && sess.title === '新会话' && sess.messages.length <= 1) useApp.getState().renameSession(sid, cleanText.slice(0, 18) || '新会话');
+  if (sess && sess.title === '新会话' && sess.messages.length <= 1) useApp.getState().renameSession(sid, cleanText.length > 20 ? `${cleanText.slice(0, 20)}…` : cleanText || '新会话');
   if (s.attachments.length) useApp.setState({ attachments: [] });
   await runLoop(sid);
   void opts;
+}
+
+/** 重新生成：删掉最后一条用户消息之后的所有回复，再跑一轮 */
+export async function regenerate(sid: string): Promise<void> {
+  if (isRunning()) { useApp.getState().toast('正在执行，先停止再重试', 'warn'); return; }
+  const s = useApp.getState();
+  const sess = s.sessions.find((x) => x.id === sid);
+  if (!sess) return;
+  let i = sess.messages.length - 1;
+  while (i >= 0 && sess.messages[i].role !== 'user') i--;
+  if (i < 0) return;
+  const kept = sess.messages.slice(0, i + 1);
+  useApp.setState({ sessions: s.sessions.map((x) => x.id === sid ? { ...x, messages: kept, updatedAt: Date.now() } : x) });
+  await runLoop(sid);
+}
+
+/** 编辑重发：截断到指定用户消息之前，返回去掉附件注记的原文 */
+export function rewindForEdit(sid: string, msgId: string): string {
+  if (isRunning()) { useApp.getState().toast('正在执行，先停止再编辑', 'warn'); return ''; }
+  const s = useApp.getState();
+  const sess = s.sessions.find((x) => x.id === sid);
+  if (!sess) return '';
+  const idx = sess.messages.findIndex((m) => m.id === msgId);
+  if (idx < 0) return '';
+  const m = sess.messages[idx];
+  const kept = sess.messages.slice(0, idx);
+  useApp.setState({ sessions: s.sessions.map((x) => x.id === sid ? { ...x, messages: kept, updatedAt: Date.now() } : x) });
+  const cut = m.content.indexOf('\n\n【附件】');
+  return cut >= 0 ? m.content.slice(0, cut) : m.content;
 }
 
 async function runLoop(sid: string): Promise<void> {
@@ -153,23 +230,31 @@ async function runLoop(sid: string): Promise<void> {
       const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
       const userText = lastUser?.content ?? '';
       const sys = buildSystemPrompt(userText, session);
-      const chatMsgs = sessionToChatMsgs(session, sys.text);
+      const fast = !!s.settings.fastMode;
+      const sysText = fast ? `${sys.text}\n\n【高速模式已开启】优先直接给结论、压缩思考与铺垫；客户端按 2× 速度流式呈现，用量按 2× 记录。` : sys.text;
+      const chatMsgs = sessionToChatMsgs(session, sysText);
       const provider = s.providers.find((p) => p.id === s.activeProviderId) ?? s.providers[0];
-      const activeSkills = resolveSkills();
+      const activeSkills = resolveSkillsForText(userText, s);
       skillCtx.skillOn = (id) => activeSkills.has(id);
 
       // 思考档位与闸值
       let tier = s.settings.thinkingTier;
-      if (s.settings.autoTier) { const auto = autoTier(userText); tier = auto === 'minimal' && s.settings.thinkingTier !== 'unlimited' ? 'minimal' : auto === 'deep' ? 'deep' : s.settings.thinkingTier; }
-      const tokenLimit = tierTokenLimit(tier) || s.settings.thinkingTokenLimit;
+      const isUncappedTier = (t: string) => t === 'unlimited' || t === 'max' || t === 'ultra';
+      if (s.settings.autoTier) { const auto = autoTier(userText); tier = auto === 'minimal' && !isUncappedTier(s.settings.thinkingTier) ? 'minimal' : auto === 'deep' ? 'deep' : s.settings.thinkingTier; }
+      const tokenLimit = isUncappedTier(tier) ? 0 : (tierTokenLimit(tier) || s.settings.thinkingTokenLimit);
       const timeLimitMs = s.settings.thinkingTimeLimitSec * 1000;
 
       const asstId = uid('m_');
       const startedAt = Date.now();
+      const stepHits: EngineHit[] = step === 0 && s.settings.engineEnabled ? matchEngines(userText, 2) : [];
+      if (stepHits.length) {
+        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `引擎命中：${stepHits.map((h) => h.engine.name).join('、')}`, detail: stepHits.map((h) => `${h.engine.id}（${h.hits.join('、')}）`).join('；') });
+      }
       const asst: Message = {
         id: asstId, role: 'assistant', content: '', createdAt: startedAt, model: s.activeModel, providerId: s.activeProviderId,
         thinking: { active: true, text: '', tokens: 0, startedAt, truncatedBy: null },
         toolCalls: [],
+        engines: stepHits.length ? stepHits.map((h) => ({ id: h.engine.id, name: h.engine.name })) : undefined,
       };
       s.pushMessage(sid, asst);
 
@@ -193,7 +278,7 @@ async function runLoop(sid: string): Promise<void> {
       try {
         const stream = chatStream({
           provider, model: s.activeModel, messages: chatMsgs, tools: toolSchemas(),
-          temperature: s.settings.temperature, topP: s.settings.topP, signal: controller.signal,
+          temperature: s.settings.temperature, topP: s.settings.topP, signal: controller.signal, fast,
         });
         for await (const ev of stream) {
           if (ev.type === 'reasoning') {
@@ -250,7 +335,8 @@ async function runLoop(sid: string): Promise<void> {
       // 估算 token 与费用
       if (!tokensIn) tokensIn = chatMsgs.reduce((n, m) => n + tokensOf(m.content ?? ''), 0);
       if (!tokensOut) tokensOut = tokensOf(textAcc) + (thinkState.tokens || 0);
-      const cost = estimateCost(s.activeModel, tokensIn, tokensOut);
+      const cost = estimateCost(s.activeModel, tokensIn, tokensOut) * (fast ? 2 : 1);
+      if (fast) { tokensIn *= 2; tokensOut *= 2; }
 
       // 执行工具
       if (toolCalls.length && !controller.signal.aborted) {
@@ -269,6 +355,20 @@ async function runLoop(sid: string): Promise<void> {
           } else {
             try { argsObj = tc.args?.trim() ? JSON.parse(tc.args) : {}; }
             catch { argsObj = {}; resultStr = JSON.stringify({ error: '参数不是合法 JSON。正确格式示例：' + (def.example ?? '{}') }); status = 'error'; }
+            const needsConfirm = MUTATING_TOOLS.has(tc.name) || (tc.name === 'image_generate' && !!argsObj.output_path);
+            if (status === 'ok' && needsConfirm) {
+                const perm = useApp.getState().settings.accessPermission;
+                if (perm === 'readonly') {
+                  status = 'blocked';
+                  resultStr = JSON.stringify({ blocked: true, reason: '当前访问权限为「只读访问」，禁止写入文件、执行命令或释放技能文件。', hint: '请用户在输入坞底栏把访问权限切到「询问后修改」或「完全访问」后再试。' });
+                } else if (perm === 'ask') {
+                  const allowed = await waitAccessConfirm(tc.name, argsObj);
+                  if (!allowed || controller.signal.aborted) {
+                    status = 'blocked';
+                    resultStr = JSON.stringify({ blocked: true, reason: '用户拒绝了本次操作（访问权限：询问后修改）。', hint: '不要重试同一操作；说明需要什么权限并等待用户调整访问权限。' });
+                  }
+                }
+              }
             if (status === 'ok') {
               // 技能包装拦截
               const guard = runSkillWrappers(tc.name, argsObj, skillCtx);
@@ -305,7 +405,7 @@ async function runLoop(sid: string): Promise<void> {
 
       // 用量审计（热力图数据源）
       if (tokensIn || tokensOut) {
-        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}`, model: s.activeModel, tokensIn, tokensOut, cost });
+        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}${fast ? ' · 高速 2×' : ''}`, model: s.activeModel, tokensIn, tokensOut, cost });
       }
 
       // 提问卡片挂起：停止循环，等用户回答后回灌
@@ -385,80 +485,174 @@ export async function processQueue(): Promise<void> {
   } finally { queueBusy = false; }
 }
 
-// ---------- 子 Agent ----------
+// ---------- 真实模型调用辅助（子 Agent / 多模型 / 集群成员共用） ----------
+function resolveProviderForModel(model: string): ProviderConfig | undefined {
+  const s = useApp.getState();
+  if (model === 'mock-fang') return s.providers.find((p) => p.kind === 'mock') ?? s.providers.find((p) => p.id === 'mock') ?? s.providers[0];
+  if (openCodeModelInfo(model)) {
+    ensureOpenCodeProvider();
+    return useApp.getState().providers.find((p) => p.id === 'opencode');
+  }
+  const snap = allCatalogModels().find((m) => m.id === model);
+  if (snap) {
+    const p = s.providers.find((x) => x.id === snap.provider);
+    if (p) return p;
+    if (snap.provider === 'mock') return s.providers.find((x) => x.kind === 'mock');
+  }
+  return s.providers.find((p) => p.id === s.activeProviderId) ?? s.providers[0];
+}
+
+async function runModelOnce(provider: ProviderConfig | undefined, model: string, system: string, user: string, signal?: AbortSignal): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
+  if (!provider) throw new Error('没有可用供应商，请先在模型面板配置');
+  let text = '';
+  let tokensIn = 0, tokensOut = 0;
+  const stream = chatStream({
+    provider, model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    tools: [], temperature: useApp.getState().settings.temperature, topP: useApp.getState().settings.topP, signal: signal ?? new AbortController().signal,
+  });
+  for await (const ev of stream) {
+    if (ev.type === 'text') text += ev.delta;
+    else if (ev.type === 'reasoning' && !text) text += ev.delta; // 部分推理模型只吐 reasoning
+    else if (ev.type === 'usage') { tokensIn = ev.tokensIn; tokensOut = ev.tokensOut; }
+  }
+  if (!tokensIn) tokensIn = tokensOf(system + user);
+  if (!tokensOut) tokensOut = tokensOf(text);
+  return { text, tokensIn, tokensOut };
+}
+
+function workspaceDigest(limit = 2600): string {
+  const files = useApp.getState().vaultFiles;
+  const names = Object.keys(files);
+  let out = `工作区文件（${names.length}）：${names.join('、')}`;
+  let budget = limit;
+  for (const n of names.slice(0, 6)) {
+    if (budget <= 0) break;
+    const body = files[n] ?? '';
+    const cut = body.slice(0, Math.min(700, budget));
+    out += `\n\n--- ${n} ---\n${cut}`;
+    budget -= cut.length;
+  }
+  return out;
+}
+
+// ---------- 集群 · 探索成员 ----------
 export async function spawnSubAgents(prompt: string): Promise<void> {
   const s = useApp.getState();
   const maxAlive = s.settings.subAgentMaxAlive;
   const running = s.subAgents.filter((a) => a.status === 'running').length;
   const used = s.subAgents.length;
-  if (running >= maxAlive) { s.toast(`子 Agent 并发已满（${running}/${maxAlive}），派生请求已排队`, 'warn'); return; }
-  if (used >= s.settings.subAgentMaxTotal) { s.toast(`单父会话累计派生已达上限（${s.settings.subAgentMaxTotal}），拒绝派生`, 'error'); return; }
+  if (running >= maxAlive) { s.toast(`集群成员并发已满（${running}/${maxAlive}），派发请求已排队`, 'warn'); return; }
+  if (used >= s.settings.subAgentMaxTotal) { s.toast(`单父会话累计派发已达上限（${s.settings.subAgentMaxTotal}），拒绝派发`, 'error'); return; }
   const budget = Math.round(s.settings.subAgentBudgetPct);
   const tasks = [
-    { name: '探索-A', role: '查工作区结构与关键文件' },
-    { name: '探索-B', role: '查审计日志与改动热点' },
-  ].slice(0, Math.max(1, maxAlive - running));
-  s.pushAudit({ kind: 'agent', actor: 'FangCode', summary: `派生子 Agent：${tasks.map((t) => t.name).join('、')}（预算为父预算 ${budget}%）` });
+    { name: '探索-A', role: '梳理工作区结构与关键文件，找出与任务最相关的 3 个文件并给出结论' },
+    { name: '探索-B', role: '审查代码与审计线索，列出最多 3 条有证据的风险或改进点' },
+  ].slice(0, Math.max(1, maxAlive - running)).map((t) => ({ ...t, id: uid('sa_') }));
+  s.pushAudit({ kind: 'agent', actor: 'FangCode', summary: `派发集群探索成员：${tasks.map((t) => t.name).join('、')}（预算为父预算 ${budget}%）` });
   for (const t of tasks) {
-    s.pushSubAgent({ id: uid('sa_'), name: t.name, role: t.role, status: 'running', tokens: 0, startedAt: Date.now() });
+    useApp.getState().pushSubAgent({ id: t.id, name: t.name, role: t.role, status: 'running', tokens: 0, startedAt: Date.now() });
   }
-  for (const t of tasks) {
-    const id = useApp.getState().subAgents.find((a) => a.name === t.name && a.status === 'running')?.id;
-    if (!id) continue;
-    await sleep(1400 + Math.random() * 800);
-    const st = useApp.getState();
-    const files = Object.keys(st.vaultFiles).length;
-    const edits = st.audit.filter((a) => a.file).length;
-    const result = t.name === '探索-A'
-      ? `工作区共 ${files} 个文件：${Object.keys(st.vaultFiles).join('、')}。样式令牌集中在 src/styles/theme.css，组件在 src/components/AccentButton.tsx。`
-      : `审计日志共 ${st.audit.length} 条，其中文件改动 ${edits} 条。热点集中在 theme.css 与 format.ts。`;
-    st.updateSubAgent(id, { status: 'done', result, tokens: 900 + Math.round(Math.random() * 600) });
-    useApp.getState().pushAudit({ kind: 'agent', actor: t.name, summary: `子 Agent 回收：${t.role}`, model: st.activeModel, tokensIn: 420, tokensOut: 380 });
-  }
-  useApp.getState().toast('子 Agent 已回收，结论摘要见「多智能体」面板', 'ok');
-  void prompt;
+  const digest = workspaceDigest();
+  await Promise.all(tasks.map(async (t) => {
+    const cur = useApp.getState();
+    const model = cur.activeModel;
+    const provider = resolveProviderForModel(model);
+    const system = `你是 FangCode 集群成员「${t.name}」，职责：${t.role}。只依据给定工作区上下文与父任务作答，给结论和证据（文件/条目），不确定就直说，不要编造未出现的内容。`;
+    const user = `父任务：${prompt || '梳理当前工作区'}\n\n${digest}`;
+    try {
+      const r = await runModelOnce(provider, model, system, user);
+      if (!r.text.trim()) throw new Error('模型返回为空');
+      useApp.getState().updateSubAgent(t.id, { status: 'done', result: r.text.trim(), tokens: r.tokensIn + r.tokensOut });
+      useApp.getState().pushAudit({ kind: 'agent', actor: t.name, summary: `集群成员回收：${t.role}`, model, tokensIn: r.tokensIn, tokensOut: r.tokensOut, cost: estimateCost(model, r.tokensIn, r.tokensOut) });
+    } catch (e: any) {
+      const msg = String(e?.message ?? e).slice(0, 200);
+      useApp.getState().updateSubAgent(t.id, { status: 'failed', result: `执行失败：${msg}` });
+      useApp.getState().pushAudit({ kind: 'agent', actor: t.name, summary: `集群成员失败：${t.role}`, detail: msg, model });
+    }
+  }));
+  const done = useApp.getState().subAgents.filter((a) => tasks.some((t) => t.id === a.id) && a.status === 'done').length;
+  useApp.getState().toast(done ? `集群成员已回收 ${done}/${tasks.length}，结论见「集群」` : '集群成员全部失败，原因见「集群」', done ? 'ok' : 'warn');
 }
 
 // ---------- 多模型并跑 ----------
 export async function runMultiModels(prompt: string, models: string[]): Promise<{ model: string; text: string; error?: string }[]> {
   const s = useApp.getState();
-  const provider = s.providers.find((p) => p.id === s.activeProviderId) ?? s.providers[0];
-  const sys = buildSystemPrompt(prompt, s.sessions[0]);
+  const session = s.sessions.find((x) => x.id === s.activeSessionId) ?? s.sessions[0];
+  const activeSys = buildSystemPrompt(prompt, session);
   const results = await Promise.all(models.map(async (model) => {
-    let text = '';
     try {
-      const ac = new AbortController();
-      const stream = chatStream({ provider, model: model === 'mock-fang' || provider.kind === 'mock' ? model : model, messages: [{ role: 'system', content: sys.text }, { role: 'user', content: prompt }], tools: [], temperature: s.settings.temperature, topP: s.settings.topP, signal: ac.signal });
-      for await (const ev of stream) if (ev.type === 'text') text += ev.delta;
-      return { model, text };
-    } catch (e: any) { return { model, text: '', error: String(e?.message ?? e) }; }
+      const provider = resolveProviderForModel(model);
+      const sys = model === s.activeModel ? activeSys : buildSystemPrompt(prompt, session, detectVendor(model, provider?.name ?? '', provider?.id ?? ''));
+      const r = await runModelOnce(provider, model, sys.text, prompt);
+      if (!r.text.trim()) throw new Error('模型返回为空');
+      return { model, text: r.text.trim() };
+    } catch (e: any) { return { model, text: '', error: String(e?.message ?? e).slice(0, 160) }; }
   }));
-  useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `多模型并跑 ${models.length} 路`, model: models[0], tokensIn: 300, tokensOut: results.reduce((n, r) => n + tokensOf(r.text), 0), cost: 0 });
+  const tokensOut = results.reduce((n, r) => n + tokensOf(r.text), 0);
+  useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `多模型并跑 ${models.length} 路（成功 ${results.filter((r) => !r.error).length}）`, model: models[0], tokensIn: tokensOf(activeSys.text + prompt) * models.length, tokensOut, cost: 0 });
   return results;
 }
 
-// ---------- 集群成员执行 ----------
+// ---------- 集群成员执行（真实调用成员模型，支持跨厂商申请与确认） ----------
+const EXPENSIVE_VENDORS = new Set(['openai', 'anthropic', 'google', 'xai']);
+
 export async function runClusterMember(memberId: string, task: string): Promise<void> {
   const s = useApp.getState();
   const m = s.agents.find((a) => a.id === memberId);
   if (!m) return;
+  if (m.status === 'working') { s.toast(`成员「${m.name}」正在执行`, 'warn'); return; }
   const activeCount = s.agents.filter((a) => a.status === 'working').length;
   if (activeCount >= s.settings.clusterActivePerTurn) { s.toast(`单轮同时活跃成员已达上限（${s.settings.clusterActivePerTurn}）`, 'warn'); return; }
-  if (m.spentToday + 1200 > m.budgetPerDay) { s.toast(`成员「${m.name}」今日预算已用尽`, 'warn'); return; }
-  useApp.getState().setAgents(useApp.getState().agents.map((a) => a.id === memberId ? { ...a, status: 'working' } : a));
-  await sleep(1200);
-  const st = useApp.getState();
-  const files = Object.keys(st.vaultFiles);
-  let result = '';
-  if (m.id === 'a-review') result = `审查建议：\n1) format.ts 的 formatBytes 未处理负数输入（边界）。\n2) theme.css 的 --accent 对比度 4.1:1，略低于 AA 4.5:1。\n3) 其余未见正确性问题。`;
-  else if (m.id === 'a-test') result = `已检查 tests/format.test.ts：3 条用例覆盖 B/KB/MB，建议补 0 字节与负数两条边界。`;
-  else if (m.id === 'a-doc') result = `文档建议：README 增加「如何运行」小节，列出 npm install 与 npm run dev。`;
-  else result = `数据整理：工作区共 ${files.length} 个文件，样式令牌 4 个，未发现异常数值。`;
-  useApp.getState().setAgents(useApp.getState().agents.map((a) => a.id === memberId ? { ...a, status: 'idle', spentToday: a.spentToday + 1200 } : a));
-  useApp.getState().pushAudit({ kind: 'agent', actor: m.name, summary: `集群成员执行：${task.slice(0, 40)}`, detail: result, model: m.model, tokensIn: 400, tokensOut: 500 });
-  // 统一汇总成一条回复（总 Agent 汇总）
-  const sid = useApp.getState().activeSessionId;
-  useApp.getState().pushMessage(sid, { id: uid('m_'), role: 'assistant', content: `**@${m.name}** ${result}`, createdAt: Date.now(), model: m.model, agentName: m.name });
-}
+  if (m.spentToday >= m.budgetPerDay) { s.toast(`成员「${m.name}」今日预算已用尽（${m.spentToday}/${m.budgetPerDay}）`, 'warn'); return; }
 
-export function updateModelForProvider(): void { /* 占位：由 UI 调用 setActiveModel */ }
+  const model = m.model || useApp.getState().activeModel;
+  const provider = resolveProviderForModel(model);
+  const activeProvider = useApp.getState().providers.find((p) => p.id === useApp.getState().activeProviderId);
+  const memberVendor = detectVendor(model, provider?.name ?? '', provider?.id ?? '');
+  const activeVendor = detectVendor(useApp.getState().activeModel, activeProvider?.name ?? '', useApp.getState().activeProviderId);
+  const crossVendor = memberVendor !== activeVendor;
+  // 跨厂商：默认先问；选了“全部允许”后，较贵厂商（OpenAI/Anthropic/Google/xAI）仍然确认一次
+  const mustAsk = crossVendor && (useApp.getState().settings.clusterCrossVendor !== 'allow-all' || EXPENSIVE_VENDORS.has(memberVendor));
+
+  const doRun = async () => {
+    const cur = useApp.getState();
+    const member = cur.agents.find((a) => a.id === memberId);
+    if (!member || member.status === 'working') return;
+    useApp.getState().setAgents(useApp.getState().agents.map((a) => a.id === memberId ? { ...a, status: 'working' } : a));
+    const system = [
+      buildPersonaPrompt(memberVendor, 'medium'),
+      m.prompt,
+      `你是 FangCode 集群成员「${m.name}」（${m.role}）。只依据给定工作区上下文与任务作答，结论先行，给证据，不要编造。`,
+    ].filter(Boolean).join('\n\n');
+    const user = `任务：${task}\n\n${workspaceDigest()}`;
+    const sid = useApp.getState().activeSessionId;
+    try {
+      const r = await runModelOnce(provider, model, system, user);
+      if (!r.text.trim()) throw new Error('模型返回为空');
+      const total = r.tokensIn + r.tokensOut;
+      useApp.getState().setAgents(useApp.getState().agents.map((a) => a.id === memberId ? { ...a, status: 'idle', spentToday: a.spentToday + total } : a));
+      useApp.getState().pushAudit({ kind: 'agent', actor: m.name, summary: `集群成员执行：${task.slice(0, 40)}`, detail: r.text.slice(0, 400), model, tokensIn: r.tokensIn, tokensOut: r.tokensOut, cost: estimateCost(model, r.tokensIn, r.tokensOut) });
+      useApp.getState().pushMessage(sid, { id: uid('m_'), role: 'assistant', content: `**@${m.name}**\n\n${r.text.trim()}`, createdAt: Date.now(), model, providerId: provider?.id, agentName: m.name, tokens: { in: r.tokensIn, out: r.tokensOut } });
+    } catch (e: any) {
+      const msg = String(e?.message ?? e).slice(0, 240);
+      useApp.getState().setAgents(useApp.getState().agents.map((a) => a.id === memberId ? { ...a, status: 'idle' } : a));
+      useApp.getState().pushAudit({ kind: 'agent', actor: m.name, summary: `集群成员失败：${task.slice(0, 40)}`, detail: msg, model });
+      useApp.getState().pushMessage(sid, { id: uid('m_'), role: 'assistant', content: '', createdAt: Date.now(), model, providerId: provider?.id, agentName: m.name, error: `@${m.name} 执行失败：${msg}` });
+      useApp.getState().toast(`成员「${m.name}」执行失败：${msg}`, 'error');
+    }
+  };
+
+  if (mustAsk) {
+    const vendorLabel = VENDORS.find((v) => v.id === memberVendor)?.name ?? memberVendor;
+    const activeVendorLabel = VENDORS.find((v) => v.id === activeVendor)?.name ?? activeVendor;
+    const modelLabel = allCatalogModels().find((x) => x.id === model)?.name ?? model;
+    const allowAll = useApp.getState().settings.clusterCrossVendor === 'allow-all';
+    useApp.getState().setConfirm({
+      title: `集群申请调用 ${vendorLabel}`,
+      body: `集群成员「${m.name}」申请调用 ${vendorLabel} 的 ${modelLabel}（${model}）。\n当前主模型属于 ${activeVendorLabel}，本次属于跨厂商调用，可能产生额外费用。\n${allowAll ? '你已选「全部允许」，但该厂商可能较贵，仍需确认一次。' : '是否允许本次调用？'}`,
+      onOk: () => { void doRun(); },
+    });
+    return;
+  }
+  await doRun();
+}

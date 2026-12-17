@@ -4,19 +4,35 @@ import { useApp } from './core/store';
 import { stop } from './core/engine';
 import { AppLogo, Icon } from './components/Icon';
 import { LeftPanel } from './components/LeftPanel';
-import { MainPanel, LLMHeader } from './components/MainPanel';
+import { MainPanel } from './components/MainPanel';
 import { RightPanel } from './components/RightPanel';
 import { CommandPalette } from './components/CommandPalette';
 import { Dialogs } from './components/Dialogs';
-import { refreshBalance, catalogStaleDays } from './core/models';
+import { TooltipLayer } from './components/TooltipLayer';
+import { refreshBalance, catalogStaleDays, bootCatalog } from './core/models';
 import { bootNative } from './core/nativeBoot';
 import { SideDeck } from './components/SideDeck';
 import { useWorkspace } from './core/workspace';
+import { bootOpenCode } from './core/opencode';
+import { syncEnginesFromDisk } from './core/engines';
+import { openLocalFolderAsWorkspace } from './core/project';
 
-function applyTokens(t: ReturnType<typeof useApp.getState>['tokens']) {
+export { openLocalFolderAsWorkspace } from './core/project';
+
+const G_TOKEN_MAP: Record<string, string> = { g000: '--g-000', g050: '--g-050', g100: '--g-100', g200: '--g-200', g300: '--g-300', g400: '--g-400', g500: '--g-500', g600: '--g-600', g700: '--g-700', g800: '--g-800', g850: '--g-850', g900: '--g-900' };
+
+function applyTokens(t: ReturnType<typeof useApp.getState>['tokens'], dark = false) {
   const r = document.documentElement.style;
-  const map: Record<string, string> = { g000: '--g-000', g050: '--g-050', g100: '--g-100', g200: '--g-200', g300: '--g-300', g400: '--g-400', g500: '--g-500', g600: '--g-600', g700: '--g-700', g800: '--g-800', g850: '--g-850', g900: '--g-900', signal: '--signal', warn: '--warn', error: '--error' };
-  for (const [k, v] of Object.entries(map)) r.setProperty(v, (t as any)[k]);
+  if (dark) {
+    for (const v of Object.values(G_TOKEN_MAP)) r.removeProperty(v);
+  } else {
+    for (const [k, v] of Object.entries(G_TOKEN_MAP)) r.setProperty(v, (t as any)[k]);
+  }
+  const sig = String(t.signal || '').toLowerCase() === '#4a98f0' && dark ? '#5aa6ff' : t.signal;
+  r.setProperty('--signal', sig);
+  r.setProperty('--signal-raw', t.signal);
+  r.setProperty('--warn', t.warn);
+  r.setProperty('--error', t.error);
   r.setProperty('--r-1', `${5 * t.radiusScale}px`);
   r.setProperty('--r-2', `${8 * t.radiusScale}px`);
   r.setProperty('--r-3', `${10 * t.radiusScale}px`);
@@ -41,6 +57,15 @@ function Splash() {
 
 function TopBar() {
   const layout = useApp((s) => s.layout);
+  const themeMode = useApp((s) => s.settings.themeMode ?? 'light');
+  const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const h = () => setSysDark(mq.matches);
+    mq.addEventListener('change', h);
+    return () => mq.removeEventListener('change', h);
+  }, []);
+  const dark = themeMode === 'dark' || (themeMode === 'system' && sysDark);
   const sessionTitle = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.title ?? '');
   const running = useApp((s) => s.runningSessionId !== null);
   const deckOpen = useWorkspace((s) => s.deckOpen);
@@ -58,13 +83,14 @@ function TopBar() {
       {sessionTitle && <><span className="topbar-sep">/</span><span className="topbar-title">{sessionTitle}</span></>}
       <span className="grow" />
       {running && <span className="chip signal"><span className="status-dot" style={{ width: 6, height: 6 }} />运行中</span>}
-      <div className="topbar-model"><LLMHeader /></div>
+      <button className="tb-icon" data-tip={dark ? '切换到浅色模式' : '切换到深色模式'} aria-label="切换明暗主题" data-ui="theme-toggle" onClick={() => useApp.getState().setSettings({ themeMode: dark ? 'light' : 'dark' })}><Icon name={dark ? 'sun' : 'moon'} size={16} /></button>
       <button className={`tb-icon ${deckOpen ? 'on' : ''}`} data-tip="侧边页：查看器 / 无限画布" aria-label="侧边页" data-ui="deck-toggle" onClick={() => useWorkspace.getState().toggleDeck()}><Icon name="layers" size={16} /></button>
       <div className="tb-more" ref={moreRef}>
         <button className={`tb-icon ${moreOpen ? 'on' : ''}`} data-tip="更多" aria-label="更多" data-ui="topbar-more" onClick={() => setMoreOpen(!moreOpen)}><Icon name="more-horizontal" size={16} /></button>
         {moreOpen && (
           <div className="popover tb-menu" data-ui="topbar-menu">
             <button className="menu-item" onClick={() => menuAct(() => useApp.getState().setLayout({ rightVisible: !layout.rightVisible }))}><Icon name="columns" size={14} /><span className="grow">{layout.rightVisible ? '收起右栏' : '展开右栏'}</span><span className="faint">自省 · 自改 · 审计 · 产物</span></button>
+            <button className="menu-item" onClick={() => menuAct(() => void openLocalFolderAsWorkspace())} data-ui="menu-open-folder"><Icon name="folder" size={14} /><span className="grow">{useApp.getState().workspaceRoot ? '切换本地文件夹…' : '打开本地文件夹…'}</span><span className="faint">作为工作区</span></button>
             <button className="menu-item" onClick={() => menuAct(() => useApp.setState({ rolePreview: { open: true } }))}><Icon name="eye" size={14} /><span className="grow">角色与系统提示词</span></button>
             <button className="menu-item" onClick={() => menuAct(() => useApp.getState().setCommandOpen(true))}><Icon name="command" size={14} /><span className="grow">命令面板</span><kbd>Ctrl K</kbd></button>
             <div className="menu-sep" />
@@ -76,14 +102,15 @@ function TopBar() {
   );
 }
 
-const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'heatmap' | 'glossary' | 'assets'; icon: string; label: string }[] = [
+const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'assets'; icon: string; label: string }[] = [
   { id: 'sessions', icon: 'chat', label: '会话' },
   { id: 'models', icon: 'model', label: '模型' },
+  { id: 'engines', icon: 'sparkles', label: '引擎' },
   { id: 'skills', icon: 'skills', label: '技能' },
-  { id: 'agents', icon: 'agents', label: '多智能体' },
+  { id: 'agents', icon: 'agents', label: '集群' },
   { id: 'heatmap', icon: 'heatmap', label: '热力图' },
   { id: 'glossary', icon: 'glossary', label: '术语库' },
-  { id: 'assets', icon: 'assets', label: '人格与素材' },
+  { id: 'assets', icon: 'assets', label: 'AI 人格' },
 ];
 
 function Rail() {
@@ -92,7 +119,7 @@ function Rail() {
   const leftOnRight = layout.leftOnRight;
   return (
     <nav className="rail" data-ui="rail" aria-label="主导航">
-      <button className="rail-new" data-ui="new-session" data-tip="新建任务" aria-label="新建任务" onClick={() => { useApp.getState().newSession(); useApp.getState().setPanel('sessions'); useApp.getState().setLayout({ leftVisible: true }); }}><Icon name="plus" size={18} sw={2.2} /></button>
+      <button className="rail-new" data-ui="new-session" data-tip="新建任务（Ctrl+N）" aria-label="新建任务" onClick={() => { useApp.getState().newSession(); useApp.getState().setPanel('sessions'); useApp.getState().setLayout({ leftVisible: true }); window.setTimeout(() => window.dispatchEvent(new Event('fc:composer-focus')), 60); }}><Icon name="plus" size={18} sw={2.2} /></button>
       {!leftOnRight && RAIL_ITEMS.map((it) => (
         <button key={it.id} className={`rail-btn ${panel === it.id && layout.leftVisible ? 'active' : ''}`} data-tip={it.label} aria-label={it.label}
           onClick={() => { if (panel === it.id && layout.leftVisible) useApp.getState().setLayout({ leftVisible: false }); else { useApp.getState().setPanel(it.id); useApp.getState().setLayout({ leftVisible: true }); } }}>
@@ -154,8 +181,22 @@ export default function App() {
   const layout = useApp((s) => s.layout);
   const settings = useApp((s) => s.settings);
   const [booted, setBooted] = useState(false);
+  const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const themeMode = settings.themeMode ?? 'light';
+  const resolvedTheme: 'light' | 'dark' = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode === 'dark' ? 'dark' : 'light';
 
-  useEffect(() => { applyTokens(tokens); }, [tokens]);
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const h = () => setSysDark(mq.matches);
+    mq.addEventListener('change', h);
+    return () => mq.removeEventListener('change', h);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+    document.documentElement.style.colorScheme = resolvedTheme;
+    applyTokens(tokens, resolvedTheme === 'dark');
+  }, [tokens, resolvedTheme]);
 
   useEffect(() => {
     try {
@@ -168,6 +209,9 @@ export default function App() {
     } catch { /* ignore */ }
     const t1 = window.setTimeout(() => { setBooted(true); useApp.setState({ booted: true }); }, 860);
     void refreshBalance();
+    bootCatalog();
+    bootOpenCode();
+    void syncEnginesFromDisk();
     void bootNative().then(() => refreshBalance());
     return () => window.clearTimeout(t1);
   }, []);
@@ -177,6 +221,12 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         useApp.getState().setCommandOpen(!useApp.getState().commandOpen);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        useApp.getState().newSession();
+        window.setTimeout(() => window.dispatchEvent(new Event('fc:composer-focus')), 60);
+        return;
       }
       if (e.key === 'Escape') {
         if (useApp.getState().commandOpen) { useApp.getState().setCommandOpen(false); return; }
@@ -223,6 +273,7 @@ export default function App() {
       {layout.statusBarVisible && <StatusBar />}
       <CommandPalette />
       <Dialogs />
+      <TooltipLayer />
     </div>
   );
 }

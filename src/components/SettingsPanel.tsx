@@ -1,15 +1,15 @@
 // FangCode · 设置全覆盖（每个设置项：默认值 / 范围 / 影响 / 是否需重启）
-import React, { useState } from 'react';
+import React from 'react';
 import { useApp } from '../core/store';
 import { NumberInput } from './NumberInput';
-import { Icon } from './Icon';
 import { ThinkingPreview, VARIANT_LABELS } from './Thinking';
 import { proposeSelfMod } from '../core/selfmod';
 import { PERSONA_PACKS } from '../core/persona';
+import { detectVendor } from '../core/catalog';
 
 function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
-    <div className="set-row" title={hint}>
+    <div className="set-row" data-tip={hint}>
       <span className="set-label"><span>{label}</span>{hint && <small>{hint}</small>}</span>
       <span className="set-ctl">{children}</span>
     </div>
@@ -25,8 +25,11 @@ function Seg<T extends string>({ value, options, onChange }: { value: T; options
 export function SettingsPanel() {
   const settings = useApp((s) => s.settings);
   const set = useApp.getState().setSettings;
-  const [personaImportText, setPersonaImportText] = useState('');
-  const [showImport, setShowImport] = useState(false);
+  const activeModel = useApp((s) => s.activeModel);
+  const activeProviderId = useApp((s) => s.activeProviderId);
+  const providers = useApp((s) => s.providers);
+  const detectedVendor = detectVendor(activeModel, providers.find((p) => p.id === activeProviderId)?.name ?? '', activeProviderId);
+  const detectedPersona = PERSONA_PACKS[detectedVendor] ?? PERSONA_PACKS.custom;
 
   const presets: { name: string; patch: Record<string, unknown> }[] = [
     { name: '默认 · 浅蓝', patch: { signal: '#4a98f0', radiusScale: 1, density: 1, fontScale: 1, motionMs: 1 } },
@@ -38,9 +41,21 @@ export function SettingsPanel() {
 
   return (
     <div className="col" style={{ gap: 2 }} data-ui="settings-panel">
+      <div className="section-label">外观主题</div>
+      <Row label="明暗模式" hint="浅色 / 深色 / 跟随系统；悬停提示也会跟随主题配色">
+        <Seg value={settings.themeMode ?? 'light'} options={[['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']]} onChange={(v) => set({ themeMode: v })} />
+      </Row>
+
       <div className="section-label">Harness 与权限</div>
       <Row label="Harness ID" hint="标识接入的 harness 实例；留空使用默认">
         <input className="field" style={{ width: 150 }} value={settings.harnessId} placeholder="留空 = 本地" onChange={(e) => set({ harnessId: e.target.value })} />
+      </Row>
+      <Row label="访问权限" hint="只读访问 / 询问后修改（默认）/ 完全访问；与输入坞底栏权限胶囊同步，写入、命令、技能释放与自改都受它控制">
+        <select className="field" style={{ width: 112 }} data-ui="settings-access" value={settings.accessPermission} onChange={(e) => set({ accessPermission: e.target.value as typeof settings.accessPermission })}>
+          <option value="readonly">只读访问</option>
+          <option value="ask">询问后修改</option>
+          <option value="full">完全访问</option>
+        </select>
       </Row>
       <Row label="自省权限" hint="读运行时状态的范围">
         <Seg value={settings.introspectLevel} options={[['readonly', '只读感应'], ['propose', '提案修改'], ['direct', '直接修改']]} onChange={(v) => set({ introspectLevel: v })} />
@@ -52,6 +67,14 @@ export function SettingsPanel() {
         <select className="field" style={{ width: 100 }} value={settings.logLevel} onChange={(e) => set({ logLevel: e.target.value as any })}>
           {['debug', 'info', 'warn', 'error'].map((l) => <option key={l}>{l}</option>)}
         </select>
+      </Row>
+
+      <div className="section-label">引擎</div>
+      <Row label="启用引擎" hint="命中关键词或描述相似时自动带入 .eng 扩展提示词与示例；关闭后完全不使用">
+        <Switch on={settings.engineEnabled} onChange={(v) => set({ engineEnabled: v })} />
+      </Row>
+      <Row label="引擎库" hint="管理、导入 .eng，单独开关某个引擎">
+        <button className="btn small" data-ui="settings-open-engines" onClick={() => useApp.getState().setPanel('engines')}>打开引擎面板</button>
       </Row>
 
       <div className="section-label">采样与上下文</div>
@@ -81,17 +104,36 @@ export function SettingsPanel() {
       </Row>
 
       <div className="section-label">思考控制</div>
-      <Row label="默认档位" hint="极简 ≤512 / 标准 ≤2k / 深度 ≤8k / 不限（仍受时长闸）">
-        <Seg value={settings.thinkingTier} options={[['minimal', '极简'], ['standard', '标准'], ['deep', '深度'], ['unlimited', '不限']]} onChange={(v) => set({ thinkingTier: v, thinkingTokenLimit: v === 'minimal' ? 512 : v === 'standard' ? 2000 : v === 'deep' ? 8000 : 2000 })} />
+      <Row label="默认档位" hint="轻度 ≤512 / 中 ≤2k / 高 ≤8k / 极高、最高、Ultra 不限 token，仍受时长闸">
+        <select
+          className="field"
+          style={{ width: 150 }}
+          value={settings.thinkingTier}
+          data-ui="settings-thinking-tier"
+          onChange={(e) => {
+            const v = e.target.value as typeof settings.thinkingTier;
+            set({ thinkingTier: v, thinkingTokenLimit: v === 'minimal' ? 512 : v === 'standard' ? 2000 : v === 'deep' ? 8000 : 0, autoTier: false });
+          }}
+        >
+          <option value="minimal">轻度</option>
+          <option value="standard">中</option>
+          <option value="deep">高</option>
+          <option value="unlimited">极高</option>
+          <option value="max">最高</option>
+          <option value="ultra">Ultra</option>
+        </select>
       </Row>
-      <Row label="思考 token 上限" hint="512 / 2k / 8k / 不限；先到先停">
+      <Row label="思考 token 上限" hint="512 / 2k / 8k / 不限（0 = 不限，仅受时长闸）；先到先停">
         <NumberInput value={settings.thinkingTokenLimit} min={0} max={64000} step={256} unit="tok" width={104} onChange={(v) => set({ thinkingTokenLimit: v })} />
       </Row>
       <Row label="思考时长上限" hint="30s–600s，默认 60s；到点自动截断并保留摘要">
         <NumberInput value={settings.thinkingTimeLimitSec} min={30} max={600} step={5} unit="s" onChange={(v) => set({ thinkingTimeLimitSec: v })} />
       </Row>
-      <Row label="按任务自动选档" hint="改动 <20 行 → 极简；提到架构/设计 → 深度">
+      <Row label="按任务自动选档" hint="改动 <20 行 → 轻度；提到架构/设计 → 高">
         <Switch on={settings.autoTier} onChange={(v) => set({ autoTier: v })} />
+      </Row>
+      <Row label="高速模式" hint="速度 ×2、用量按 2× 记录；OpenAI 官方接口自动走 priority 服务层，本地模拟模式演示速度翻倍">
+        <Switch on={!!settings.fastMode} onChange={(v) => set({ fastMode: v })} />
       </Row>
 
       <div className="section-label">思考动画</div>
@@ -121,51 +163,40 @@ export function SettingsPanel() {
         <Switch on={settings.cheapMode} onChange={(v) => set({ cheapMode: v, multimodalPolicy: v ? 'toolchain' : 'auto' })} />
       </Row>
 
-      <div className="section-label">智能体与集群</div>
-      <Row label="子 Agent 并发上限" hint="默认 3，范围 1–8；超限排队或拒绝">
+      <div className="section-label">集群</div>
+      <Row label="探索成员并发上限" hint="集群探索成员并发默认 3，范围 1–8；超限排队或拒绝">
         <NumberInput value={settings.subAgentMaxAlive} min={1} max={8} onChange={(v) => set({ subAgentMaxAlive: v })} />
       </Row>
-      <Row label="单父会话累计派生" hint="默认 12，范围 4–40">
+      <Row label="单父会话累计派发" hint="默认 12，范围 4–40">
         <NumberInput value={settings.subAgentMaxTotal} min={4} max={40} onChange={(v) => set({ subAgentMaxTotal: v })} />
       </Row>
-      <Row label="嵌套深度" hint="默认 1，范围 1–2；默认禁止孙 Agent">
+      <Row label="嵌套深度" hint="默认 1，范围 1–2；默认禁止集群成员继续向下嵌套">
         <NumberInput value={settings.subAgentDepth} min={1} max={2} onChange={(v) => set({ subAgentDepth: v })} />
       </Row>
-      <Row label="子 Agent 预算占比" hint="父预算 10%–50%，默认 25%">
+      <Row label="探索成员预算占比" hint="父预算 10%–50%，默认 25%">
         <NumberInput value={settings.subAgentBudgetPct} min={10} max={50} step={5} unit="%" onChange={(v) => set({ subAgentBudgetPct: v })} />
       </Row>
       <Row label="多模型并跑数" hint="默认 2，最大 4">
         <NumberInput value={settings.multiRunN} min={2} max={4} onChange={(v) => set({ multiRunN: v })} />
       </Row>
-      <Row label="集群成员上限" hint="默认 8，范围 2–16">
-        <NumberInput value={settings.clusterMax} min={2} max={16} onChange={(v) => set({ clusterMax: v })} />
+      <Row label="集群成员上限" hint="默认 500，范围 2–500">
+        <NumberInput value={settings.clusterMax} min={2} max={500} onChange={(v) => set({ clusterMax: Math.min(500, v) })} />
       </Row>
-      <Row label="单轮同时活跃成员" hint="默认 3，范围 1–6">
-        <NumberInput value={settings.clusterActivePerTurn} min={1} max={6} onChange={(v) => set({ clusterActivePerTurn: v })} />
+      <Row label="单轮同时活跃成员" hint="默认 12，范围 1–500">
+        <NumberInput value={settings.clusterActivePerTurn} min={1} max={500} onChange={(v) => set({ clusterActivePerTurn: Math.min(500, v) })} />
+      </Row>
+      <Row label="跨厂商调用" hint="集群成员可申请调用其他厂商模型；选“全部允许”后，较贵厂商（OpenAI / Anthropic / Google / xAI）仍会确认一次">
+        <Seg value={settings.clusterCrossVendor} options={[['ask', '先确认'], ['allow-all', '全部允许']]} onChange={(v) => set({ clusterCrossVendor: v })} />
       </Row>
 
-      <div className="section-label">人格与语气层</div>
-      <Row label="人格形象开关" hint="默认关闭；只改语气不改任务完成度">
-        <Switch on={settings.personaEnabled} onChange={(v) => set({ personaEnabled: v })} />
+      <div className="section-label">AI 人格</div>
+      <Row label="AI 人格" hint="按回复所用 API / 模型自动识别厂商，每个厂商固定一套人格与头像；不再全局共用一套人格">
+        <button className="btn small" data-ui="settings-ai-persona" onClick={() => useApp.getState().setPanel('assets')}>查看 AI 人格</button>
       </Row>
-      <Row label="供应商人格包" hint="自定义端点用中性几何头像与通用款">
-        <select className="field" style={{ width: 140 }} value={settings.personaVendor} onChange={(e) => set({ personaVendor: e.target.value as any })}>
-          {Object.values(PERSONA_PACKS).map((p) => <option key={p.vendor} value={p.vendor}>{p.name}</option>)}
-        </select>
-      </Row>
-      <Row label="人格强度" hint="轻 / 中（默认）/ 强；任何档位都不跳过安全确认">
-        <Seg value={settings.personaStrength} options={[['light', '轻'], ['medium', '中'], ['strong', '强']]} onChange={(v) => set({ personaStrength: v })} />
-      </Row>
-      <Row label="导入自定义人格包" hint="persona-pack：persona.md + meta.json，与内置包互不影响">
-        <button className="btn small" onClick={() => setShowImport(!showImport)}>{showImport ? '收起' : '导入…'}</button>
-      </Row>
-      {showImport && (
-        <div className="col" style={{ gap: 6, marginBottom: 6 }}>
-          <input className="field" placeholder="包名称（如：阿方）" value={personaImportText} onChange={(e) => setPersonaImportText(e.target.value)} />
-          <textarea className="field" rows={3} placeholder="粘贴 persona.md 内容（人格说明 / 语气规则）" onChange={(e) => set(({ personaImport: e.target.value ? { name: personaImportText || '自定义', persona: e.target.value } : null }))} />
-          {settings.personaImport && <div className="row"><span className="tag signal">已导入：{settings.personaImport.name}</span><button className="btn small ghost" onClick={() => set({ personaImport: null })}>移除</button></div>}
-        </div>
-      )}
+      <div className="faint" style={{ fontSize: 11, margin: '0 0 8px 4px', lineHeight: 1.5 }}>
+        当前识别：<b style={{ color: 'var(--flat-ink-2)' }}>{detectedPersona.name}</b> · 固定人格「{detectedPersona.persona}」<br />
+        集群成员按各自所选模型的厂商显示对应人格与头像。
+      </div>
 
       <div className="section-label">外观方案</div>
       <div className="row wrap">

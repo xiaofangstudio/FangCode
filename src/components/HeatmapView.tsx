@@ -15,7 +15,7 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
   const exportCsv = () => {
     let csv = '';
     if (tab === 'change') {
-      csv = 'file,from,to,count\n' + heat.flatMap((h) => h.buckets.map((b) => `"${h.file}",${b.from},${b.to},${b.count}`)).join('\n');
+      csv = 'file,from,to,count\n' + heat.flatMap((h) => h.buckets.map((b) => `"${h.path}",${b.from},${b.to},${b.count}`)).join('\n');
     } else {
       csv = 'date,model,tokens,cost\n' + usage.days.flatMap((d) => d.cells.map((c) => `${d.date},"${c.key}",${c.tokens},${c.cost.toFixed(4)}`)).join('\n');
     }
@@ -38,14 +38,14 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
             {heat.map((h) => {
               const hot = h.buckets.some((b) => b.count >= 5);
               return (
-                <div key={h.file}>
+                <div key={h.path}>
                   <div className="row" style={{ justifyContent: 'space-between', marginBottom: 2 }}>
-                    <span className="heat-label" title={h.file}>{h.file}</span>
+                    <span className="heat-label" data-tip={h.path}>{h.file}</span>
                     <span className="faint" style={{ fontSize: 11 }}>{h.total} 次{hot && <span className="tag warn" style={{ marginLeft: 6 }}>建议人工介入</span>}</span>
                   </div>
                   <div className="heat-row">
                     {h.buckets.slice(0, compact ? 14 : 24).map((b, i) => (
-                      <div key={i} className="heat-cell" title={`${h.file} · 第 ${b.from}–${b.to} 行 · 改动 ${b.count} 次`} style={{ background: heatColor(b.count, maxChange), minHeight: 14 }} />
+                      <div key={i} className="heat-cell" data-tip={`${h.path} · 第 ${b.from}–${b.to} 行 · 改动 ${b.count} 次`} style={{ background: heatColor(b.count, maxChange), minHeight: 14 }} />
                     ))}
                   </div>
                 </div>
@@ -53,7 +53,7 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
             })}
           </div>
           <div className="heat-legend">
-            <span>冷</span>{[0, 0.15, 0.35, 0.55, 0.75, 1].map((t, i) => <i key={i} style={{ background: heatColor(Math.round(t * maxChange) || 0, maxChange) }} />)}<span>热（青灰阶）</span>
+            <span>冷</span>{[0, 0.15, 0.35, 0.55, 0.75, 1].map((t, i) => <i key={i} style={{ background: heatColor(Math.round(t * maxChange) || 0, maxChange) }} />)}<span>热（主题色）</span>
           </div>
         </>
       )}
@@ -68,7 +68,7 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
                   <tr key={d.date}>
                     <td className="mono">{d.date.slice(5)}</td>
                     {d.cells.map((c) => (
-                      <td key={c.key} className="num" title={`${c.tokens} tok · ¥${c.cost.toFixed(4)}`} style={{ background: heatColor(c.tokens, usage.max), color: c.tokens > usage.max * 0.5 ? 'var(--g-050)' : 'var(--g-300)', borderRadius: 4 }}>
+                      <td key={c.key} className="num" data-tip={`${c.tokens} tok · ¥${c.cost.toFixed(4)}`} style={{ background: heatColor(c.tokens, usage.max), color: c.tokens > usage.max * 0.45 ? '#ffffff' : 'var(--flat-ink-2)', borderRadius: 4 }}>
                         {c.tokens ? c.tokens.toLocaleString('zh-CN') : '·'}
                       </td>
                     ))}

@@ -9,6 +9,9 @@ function summarize(name: string, args: string): string {
   try {
     const a = JSON.parse(args || '{}');
     if (a.path) return String(a.path);
+    if (a.output_path) return String(a.output_path);
+    if (a.name) return String(a.name);
+    if (a.prompt) return String(a.prompt).slice(0, 60);
     if (a.query) return String(a.query);
     if (a.title) return String(a.title);
     if (a.kind) return String(a.kind);
@@ -38,8 +41,13 @@ function DiffView({ call }: { call: ToolCall }) {
   }
   const revert = () => {
     const reversed = hunks.map((h) => ({ start: h.start, lines: h.lines.map((l) => (l.startsWith('+') ? '-' + l.slice(1) : l.startsWith('-') ? '+' + l.slice(1) : l)) }));
-    const r = TOOL_MAP['apply_diff'].run({ path: args.path, hunks: reversed }, { sessionId: 'revert', readFiles: new Map(), searchedSymbols: new Set() });
-    void r;
+    const r = TOOL_MAP['apply_diff'].run({ path: args.path, hunks: reversed }, { sessionId: 'revert', readFiles: new Map(), searchedSymbols: new Set() }) as { ok?: boolean; content?: string; summary?: string };
+    if (!r || !r.ok) {
+      let msg = r?.summary || r?.content || '未知错误';
+      try { const j = JSON.parse(r?.content || '{}'); msg = String(j.error ?? j.message ?? msg); } catch { /* keep */ }
+      useApp.getState().toast(`撤回失败：${String(msg).slice(0, 120)}`, 'error');
+      return;
+    }
     setReverted(true);
     useApp.getState().toast(`已撤回对 ${args.path} 的改动`, 'ok');
     useApp.getState().pushAudit({ kind: 'selfmod', actor: '用户', summary: `撤回精准编辑 ${args.path}`, file: args.path, approved: true });
@@ -63,6 +71,7 @@ function DiffView({ call }: { call: ToolCall }) {
 
 export function ToolCard({ call }: { call: ToolCall }) {
   const [open, setOpen] = useState(false);
+  const artifacts = useApp((s) => s.artifacts);
   if (call.name === 'ask_user') return null;
   const statusCls = call.status === 'ok' ? 'ok' : call.status === 'error' ? 'error' : call.status === 'blocked' ? 'blocked' : call.status === 'running' ? 'running' : '';
   const statusLabel = call.status === 'ok' ? '成功' : call.status === 'error' ? '失败' : call.status === 'blocked' ? '被技能拦截' : call.status === 'running' ? '执行中' : '待执行';
@@ -71,6 +80,14 @@ export function ToolCard({ call }: { call: ToolCall }) {
   try { parsedResult = JSON.parse(call.result ?? 'null'); } catch { /* 纯文本结果 */ }
   const dur = call.startedAt && call.endedAt ? `${call.endedAt - call.startedAt}ms` : '';
   const reason = call.status === 'blocked' && parsedResult ? `${parsedResult.reason} ${parsedResult.hint ?? ''}` : null;
+  const imgArt = call.name === 'image_generate' && call.status === 'ok' && parsedResult?.artifactId
+    ? artifacts.find((a) => a.id === parsedResult.artifactId) : null;
+  const openArtifact = () => {
+    if (!imgArt) return;
+    const st = useApp.getState();
+    st.setRightTab('artifacts');
+    st.setLayout({ rightVisible: true });
+  };
 
   const prettyArgs = useMemo(() => { try { return JSON.stringify(JSON.parse(call.args || '{}'), null, 2); } catch { return call.args; } }, [call.args]);
 
@@ -88,6 +105,16 @@ export function ToolCard({ call }: { call: ToolCall }) {
         <Icon name="chevron-right" size={14} className={`tool-chev ${open ? 'open' : ''}`} />
       </div>
       {isDiff && hunksOf(call) && <div style={{ padding: '0 10px 10px' }}><DiffView call={call} /></div>}
+      {imgArt?.content && (
+        <div className="tool-img-wrap" data-ui="tool-image-preview">
+          <img className="tool-img" src={imgArt.content} alt={imgArt.title} title="点击在右侧查看器打开" onClick={openArtifact} />
+          <div className="tool-img-meta">
+            <span>{parsedResult.width}×{parsedResult.height}</span>
+            <span>{parsedResult.alpha?.hasAlpha ? 'RGBA 透明底' : '无透明通道'}</span>
+            {parsedResult.saved && parsedResult.path ? <span className="ellipsis" data-tip={parsedResult.path}>{String(parsedResult.path).split(/[\\/]/).slice(-2).join('/')}</span> : <span>仅对话产物</span>}
+          </div>
+        </div>
+      )}
       {call.status === 'blocked' && !open && reason && <div style={{ padding: '0 12px 8px', fontSize: 12, color: 'var(--warn)' }}>{reason}</div>}
       {open && (
         <div className="tool-body">

@@ -6,6 +6,10 @@ import { GLOSSARY } from './glossary';
 import { SKILL_MAP } from './skills';
 import type { AskRecord, Attachment, SelfModSnapshot } from './types';
 import { detectVendor } from './catalog';
+import { allEngines, enabledEngines, matchEngines, createEngineFromTool, useEngines, type EngineDef } from './engines';
+import { runShellCommand, extractBuiltinSkill } from './localfs';
+import { generateImageAsset, resolveImageModel } from './imagegen';
+import { useWorkspace } from './workspace';
 
 export interface ToolCtx { sessionId: string; agentName?: string; readFiles: Map<string, Set<number>>; searchedSymbols: Set<string> }
 export interface ToolResult { ok: boolean; content: string; summary?: string }
@@ -13,13 +17,19 @@ export interface ToolParam { type: string; description: string; enum?: string[];
 export interface ToolDef {
   name: string;
   description: string;
-  category: 'fs' | 'self' | 'selfmod' | 'text' | 'media' | 'system' | 'ask' | 'browser' | 'cu' | 'skill';
+  category: 'fs' | 'self' | 'selfmod' | 'text' | 'media' | 'system' | 'ask' | 'browser' | 'cu' | 'skill' | 'engine';
   params: { properties: Record<string, ToolParam>; required?: string[] };
   example?: string;
   run: (args: Record<string, any>, ctx: ToolCtx) => Promise<ToolResult> | ToolResult;
 }
 
 const J = (o: unknown) => JSON.stringify(o, null, 2);
+// 内置技能文本资源白名单（二进制 mp3 不在此列，由 skill_extract 释放）
+const BUILTIN_SKILL_TEXT: Record<string, string[]> = {
+  dance: ['SKILL.md', 'references/direction.md', 'references/effects.md', 'references/iphone.md', 'scripts/default_bgm.py', 'scripts/cues.py', 'scripts/seams.py'],
+  sound: ['SKILL.md', 'scripts/sfx.py', 'scripts/clash_freesound.py', 'references/local-setup.md'],
+  live: ['SKILL.md', 'README.md', 'references/layer-planning.md', 'references/motion-recipes.md', 'references/custom-passes.md', 'references/image-api.md', 'scripts/nb3.py', 'scripts/prepare.py', 'scripts/gen_layers.py', 'scripts/align.py', 'scripts/motion.py', 'scripts/render.py', 'scripts/check_image.py', 'setup.sh'],
+};
 const ok = (content: string, summary?: string): ToolResult => ({ ok: true, content, summary });
 const fail = (content: string): ToolResult => ({ ok: false, content });
 
@@ -221,10 +231,41 @@ export const TOOLS: ToolDef[] = [
       const testPath = a.path ?? 'tests/format.test.ts';
       const t = s.vaultFiles[testPath];
       if (!t) return fail(`找不到测试文件：${testPath}`);
-      const cases = Array.from(t.matchAll(/expect:\s*'([^']*)'/g)).map((m) => m[1]);
-      const results = cases.map((c, i) => ({ case: i + 1, expect: c, pass: true }));
-      s.pushAudit({ kind: 'skill', actor: 'AI', summary: `run_tests ${testPath}：${results.length}/${results.length} 通过` });
-      return ok(J({ path: testPath, passed: results.length, total: results.length, results }), `${results.length}/${results.length} 通过`);
+      const cases = Array.from(t.matchAll(/\{\s*input:\s*([^,}]+),\s*expect:\s*'([^']*)'\s*\}/g)).map((m) => ({ inputExpr: m[1].trim(), expect: m[2] }));
+      // 找到被测实现文件：测试里 import 的相对路径（去掉 .test 后缀同名文件）
+      const imp = t.match(/from\s+['"]([^'"]+)['"]/)?.[1] ?? '';
+      const relImp = imp.replace(/^\.\.\//, '').replace(/^\.\//, '');
+      const implPath = imp ? (/^src\//.test(relImp) ? relImp : 'src/' + relImp).replace(/\.(ts|js)$/, '') + '.ts' : '';
+      const impl = s.vaultFiles[implPath] ?? Object.entries(s.vaultFiles).find(([p]) => /format\.(ts|js)$/.test(p) && !/test/.test(p))?.[1];
+      if (!impl) return fail(`找不到测试对应的实现文件（${implPath || '未知'}）。先在 fs_list 里确认路径。`);
+      const js = impl
+        .replace(/\bexport\s+/g, '')
+        .replace(/:\s*(number|string|boolean|any|void)\b/g, '')
+        .replace(/\)\s*:\s*[A-Za-z_][\w<>\[\]| ]*\s*\{/g, ') {');
+      let mod: Record<string, any>;
+      try {
+        const names = Array.from(js.matchAll(/function\s+([A-Za-z_$][\w$]*)/g)).map((m) => m[1]);
+        if (!names.length) throw new Error('实现文件中没有可调用的 function');
+        mod = new Function(`${js}; return { ${names.join(', ')} };`)();
+      } catch (e: any) {
+        return fail(`无法在浏览器沙箱里执行该测试：${String(e?.message ?? e).slice(0, 120)}。请改用 fs_read 人工核对。`);
+      }
+      const fnName = /format/i.test(testPath) ? 'formatBytes' : (impl.match(/function\s+([A-Za-z_$][\w$]*)/)?.[1] ?? '');
+      const fn = mod[fnName];
+      if (typeof fn !== 'function') return fail(`实现文件里找不到函数 ${fnName || '(未知)'}`);
+      if (!cases.length) return fail('测试文件里没有解析到 { input, expect } 形式的用例');
+      const results = cases.map((c, i) => {
+        try {
+          const inputVal = new Function(`return (${c.inputExpr});`)();
+          const actual = String(fn(inputVal));
+          return { case: i + 1, input: c.inputExpr, expect: c.expect, actual, pass: actual === c.expect };
+        } catch (e: any) {
+          return { case: i + 1, input: c.inputExpr, expect: c.expect, actual: `执行异常：${String(e?.message ?? e).slice(0, 80)}`, pass: false };
+        }
+      });
+      const passed = results.filter((r) => r.pass).length;
+      s.pushAudit({ kind: 'skill', actor: 'AI', summary: `run_tests ${testPath}：${passed}/${results.length} 通过` });
+      return { ok: passed === results.length, content: J({ path: testPath, implPath: implPath || '(自动匹配)', passed, total: results.length, results }), summary: `${passed}/${results.length} 通过` };
     },
   },
   {
@@ -295,11 +336,43 @@ export const TOOLS: ToolDef[] = [
     params: { properties: {} },
     run: () => {
       const s = useApp.getState();
-      return ok(J({ global: s.skillGlobal, project: s.skillProject[s.project] ?? {}, session: s.skillSession[s.activeSessionId] ?? {}, definitions: Object.values(SKILL_MAP).map((k) => ({ id: k.id, name: k.name, positions: k.positions, tokenCost: k.tokenCost, conflicts: k.conflicts })) }));
+      return ok(J({ global: s.skillGlobal, project: s.skillProject[s.project] ?? {}, session: s.skillSession[s.activeSessionId] ?? {}, definitions: Object.values(SKILL_MAP).map((k) => ({ id: k.id, name: k.name, positions: k.positions, tokenCost: k.tokenCost, conflicts: k.conflicts, triggers: k.triggers ?? [] })) }));
     },
   },
   {
-    name: 'self.agents', category: 'self', description: '读子 Agent 树、状态、token 消耗与名额。',
+    name: 'skill_resource', category: 'skill', description: '读取内置技能的文本资源（参考文档 / 脚本源码）。dance：references/direction.md、effects.md、iphone.md、scripts/*.py；sound：scripts/sfx.py、clash_freesound.py、references/local-setup.md；live：references/layer-planning.md、motion-recipes.md、custom-passes.md、image-api.md、scripts/*.py、SKILL.md。',
+    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound 或 live', enum: ['dance', 'sound', 'live'] }, path: { type: 'string', description: '技能内相对路径，例如 references/direction.md' } }, required: ['skill', 'path'] },
+    example: '{"skill":"dance","path":"references/direction.md"}',
+    run: async (a) => {
+      const skill = String(a.skill ?? '').trim();
+      const rel = String(a.path ?? '').replace(/\\/g, '/').replace(/^\.?\//, '');
+      if (!BUILTIN_SKILL_TEXT[skill]) return fail(`未知内置技能：${skill}。可用：${Object.keys(BUILTIN_SKILL_TEXT).join('、')}`);
+      if (!BUILTIN_SKILL_TEXT[skill].includes(rel)) return fail(`该技能没有可读文本资源：${rel}。可读：${BUILTIN_SKILL_TEXT[skill].join('、')}`);
+      try {
+        const res = await fetch(`skills/${skill}/${rel}`);
+        if (!res.ok) return fail(`读取内置技能资源失败（HTTP ${res.status}）：${skill}/${rel}`);
+        const text = await res.text();
+        return ok(J({ skill, path: rel, bytes: text.length, content: text.slice(0, 24000) }), `读取 ${skill}/${rel}`);
+      } catch (e: any) { return fail(`读取内置技能资源失败：${String(e?.message ?? e).slice(0, 120)}`); }
+    },
+  },
+  {
+    name: 'skill_extract', category: 'skill', description: '把内置技能（dance/sound/live）的脚本、参考文档和默认 BGM 释放到当前项目的 .fangcode/skills/<skill>/，之后可用 shell_exec 在项目根目录运行。需要先选择项目（workspaceRoot）。',
+    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound 或 live', enum: ['dance', 'sound', 'live'] } }, required: ['skill'] },
+    example: '{"skill":"dance"}',
+    run: async (a) => {
+      const skill = String(a.skill ?? '').trim();
+      const root = useApp.getState().workspaceRoot;
+      if (!root) return fail('尚未选择项目：请用户在输入坞上方点「选择项目」，绑定项目文件夹后再释放内置技能。');
+      try {
+        const r = await extractBuiltinSkill(skill, root);
+        useApp.getState().pushAudit({ kind: 'skill', actor: 'AI', summary: `释放内置技能 ${skill} → ${r.dir}（${r.count} 个文件）`, approved: true });
+        return ok(J({ ok: true, skill, dir: r.dir, relativeDir: `.fangcode/skills/${skill}`, count: r.count, files: r.files, hint: `在项目根目录运行 python .fangcode/skills/${skill}/scripts/...（macOS/Linux 用 python3）` }), `已释放 ${skill}：${r.count} 个文件`);
+      } catch (e: any) { return fail(`释放内置技能失败：${String(e?.message ?? e).slice(0, 180)}`); }
+    },
+  },
+  {
+    name: 'self.agents', category: 'self', description: '读集群成员树、状态、token 消耗与名额（集群上限 500 个成员）。',
     params: { properties: {} },
     run: () => { const s = useApp.getState(); return ok(J({ limits: { maxAlive: s.settings.subAgentMaxAlive, maxTotal: s.settings.subAgentMaxTotal, depth: s.settings.subAgentDepth, budgetPct: s.settings.subAgentBudgetPct }, running: s.subAgents.filter((a) => a.status === 'running').length, subAgents: s.subAgents, cluster: s.agents })); },
   },
@@ -360,6 +433,65 @@ export const TOOLS: ToolDef[] = [
     run: (a) => { const k = String(a.term).toLowerCase(); const hits = GLOSSARY.filter((t) => t.zh.toLowerCase().includes(k) || t.en.toLowerCase().includes(k)).slice(0, 8); return ok(J(hits.length ? hits : { message: '未收录该术语', 相关: GLOSSARY.filter((t) => t.def.includes(String(a.term))).slice(0, 5) })); },
   },
   // ===== 多模态 =====
+  {
+    name: 'image_generate', category: 'media', description: '调用已配置的透明底生图模型生成或编辑图片；prompt 由 LLM 自己写，默认透明底。',
+    params: {
+      properties: {
+        prompt: { type: 'string', description: '你写好的生图/编辑提示词：主体、构图、光线、材质、风格；透明层写 isolated on a transparent background' },
+        name: { type: 'string', description: '短名（产物标题与默认文件名），如 girl、scenery' },
+        ratio: { type: 'string', description: '宽高比：1:1、2:3、3:2、3:4、4:3、9:16、16:9、4:5、5:4、21:9（默认 1:1）' },
+        size: { type: 'string', description: '可选，显式尺寸如 1024x1024；默认按 ratio 推导' },
+        quality: { type: 'string', description: '可选：low / medium / high / auto' },
+        transparent: { type: 'boolean', description: '是否需要透明底（默认 true）；会发送 background=transparent 并保存 PNG' },
+        strict_transparent: { type: 'boolean', description: 'true 时返回图没有真实 alpha 直接失败（live 分层必须设 true）' },
+        references: { type: 'array', items: { type: 'string' }, description: '参考图路径或 URL 数组（支持项目内相对路径、本机绝对路径、data: URL、https: URL）；有参考图走图生图/编辑接口' },
+        output_path: { type: 'string', description: '项目内相对路径，如 shot/layers/raw/girl.png；未选择项目时不会写盘' },
+        model_id: { type: 'string', description: '可选，临时指定某个生图模型配置 id（默认用当前「生图模型」）' },
+        extra: { type: 'object', description: '可选，额外合并进请求体的 JSON 字段（覆盖厂商特殊透明底参数）' },
+      },
+      required: ['prompt'],
+    },
+    example: '{"prompt":"isolated on a transparent background ...","name":"girl","ratio":"3:4","transparent":true,"strict_transparent":true,"references":["shot/source.png"],"output_path":"shot/layers/raw/girl.png"}',
+    run: async (a) => {
+      const s = useApp.getState();
+      const wantId = typeof a.model_id === 'string' && a.model_id.trim() ? a.model_id.trim() : undefined;
+      const cfg = resolveImageModel(s.imageModels, s.activeImageModelId, wantId);
+      if (wantId && !cfg) return fail(`未找到生图模型：${wantId}。可用：${s.imageModels.map((m) => `${m.id}(${m.name})`).join('、') || '无'}`);
+      const refsRaw = Array.isArray(a.references) ? a.references : (typeof a.references === 'string' && a.references.trim() ? [a.references] : []);
+      const r = await generateImageAsset(cfg, {
+        prompt: String(a.prompt ?? ''),
+        name: a.name ? String(a.name) : undefined,
+        ratio: a.ratio ? String(a.ratio) : undefined,
+        size: a.size ? String(a.size) : undefined,
+        quality: a.quality ? String(a.quality) : undefined,
+        transparent: a.transparent !== false,
+        strictTransparent: a.strict_transparent === true,
+        references: refsRaw.map((x: any) => String(x)),
+        outputPath: a.output_path ? String(a.output_path) : undefined,
+        extra: a.extra && typeof a.extra === 'object' && !Array.isArray(a.extra) ? a.extra : undefined,
+        root: s.workspaceRoot || undefined,
+      });
+      if (!r.ok || !r.previewDataUrl) {
+        s.pushAudit({ kind: 'media', actor: 'AI', summary: `生图失败 ${a.name ? String(a.name) : ''}`.trim(), detail: (r.error ?? '').slice(0, 240), approved: false });
+        return fail(J({ ok: false, error: r.error, model: r.model, modelName: r.modelName, protocol: r.protocol, warnings: r.warnings }));
+      }
+      const artTitle = `${r.artifactTitle || (a.name ? String(a.name) + '.png' : '生成图片')} · ${r.model}`;
+      const artId = pushArtifact('image', artTitle, r.previewDataUrl);
+      const payload = {
+        ok: true, artifactId: artId, modelName: r.modelName, model: r.model, protocol: r.protocol,
+        path: r.path, saved: r.saved, width: r.width, height: r.height, bytes: r.bytes, ratio: r.ratio,
+        alpha: r.alpha, alphaHasRealTransparency: !!r.alpha?.hasAlpha, warnings: r.warnings,
+        preview: `artifact:${artId}`,
+      };
+      s.pushAudit({
+        kind: 'media', actor: 'AI',
+        summary: `生图 ${a.name ? String(a.name) : artTitle} · ${r.model} · ${r.alpha?.hasAlpha ? 'RGBA 透明底' : '无透明通道'}`,
+        detail: r.path ? `写入 ${r.path}` : '仅对话产物',
+        approved: true,
+      });
+      return ok(J(payload), `已生成 ${r.width}×${r.height} 图片 · ${r.alpha?.hasAlpha ? 'RGBA 透明底' : '不透明'}${r.saved ? ' · 已写入 ' + r.path : ''}`);
+    },
+  },
   {
     name: 'image_info', category: 'media', description: '读图片尺寸、格式与像素信息。',
     params: { properties: { url: { type: 'string', description: '图片地址或 dataURL' } }, required: ['url'] },
@@ -514,17 +646,76 @@ export const TOOLS: ToolDef[] = [
     run: () => fail('当前为浏览器运行时，无法直接截取桌面。替代方案：在 Tauri 外壳中调用 fangcode-core 的 screenshot 命令，或让用户手动截图拖入。'),
   },
   {
-    name: 'shell_exec', category: 'system', description: '受控终端：仅 Tauri 外壳可用，白名单命令。', params: { properties: { cmd: { type: 'string', description: '命令' } }, required: ['cmd'] },
-    run: () => fail('浏览器运行时禁止执行命令。替代方案：在 Tauri 外壳中运行（受白名单与超时约束），或改用文件工具。'),
+    name: 'shell_exec', category: 'system', description: '受控终端：桌面版可执行白名单命令（node/npm/git/cargo/python 等），20 秒超时，cwd 为已打开的工作区文件夹。', params: { properties: { cmd: { type: 'string', description: '命令' } }, required: ['cmd'] },
+    run: async (a) => {
+      try {
+        const r = await runShellCommand(String(a.cmd), useApp.getState().workspaceRoot || undefined);
+        useApp.getState().pushAudit({ kind: 'tool', actor: 'AI', summary: `shell_exec：${String(a.cmd).slice(0, 80)}（退出码 ${r.code}）`, detail: (r.stdout || r.stderr).slice(0, 300) });
+        return { ok: r.code === 0, content: J(r), summary: `退出码 ${r.code}` };
+      } catch (e: any) { return fail(`命令未执行：${String(e?.message ?? e).slice(0, 200)}`); }
+    },
   },
   // ===== 浏览器 / CU（诚实降级） =====
   {
-    name: 'browse_open', category: 'browser', description: '在 FangCode 内置浏览器打开网址（需 Tauri WebView2 外壳）。', params: { properties: { url: { type: 'string', description: '网址' } }, required: ['url'] },
-    run: () => fail('内置浏览器需要 WebView2 外壳（Tauri）承载；当前浏览器预览模式下无法创建独立 WebView。替代方案：在 Tauri 外壳中调用 browse_* 命令。'),
+    name: 'browse_open', category: 'browser', description: '在 FangCode 侧边页的内置浏览器打开网址（iframe 查看器）。', params: { properties: { url: { type: 'string', description: '网址' } }, required: ['url'] },
+    run: (a) => {
+      const url = String(a.url ?? '').trim();
+      if (!/^https?:\/\//i.test(url)) return fail('只支持 http/https 网址。');
+      const id = useWorkspace.getState().openViewer(url, { kind: 'url' });
+      return ok(J({ opened: true, tabId: id, url, note: '已在侧边页查看器打开；若站点禁止 iframe 嵌入，可点查看器里的“用系统浏览器打开”。' }), `已打开 ${url}`);
+    },
   },
   {
     name: 'cu_observe', category: 'cu', description: '观察桌面（UIA 树 + 截图），需 Tauri 外壳。', params: { properties: {} },
     run: () => fail('桌面操控通道（UIA）需要 Tauri 外壳与 Windows 权限。替代方案：在 Tauri 外壳中调用 cu_* 命令。'),
+  },
+  // ===== 引擎 =====
+  {
+    name: 'engine_list', category: 'engine', description: '查看或搜索 FangCode 引擎库（.eng）：不传 query 列全部，传 query 按关键词匹配最相关引擎。',
+    params: { properties: { query: { type: 'string', description: '可选：按用户描述/关键词匹配' }, full: { type: 'boolean', description: '可选：返回提示词与示例全文（默认只给摘要）' } } },
+    example: '{"query":"液态玻璃卡片"}',
+    run: (a) => {
+      const q = String(a.query ?? '').trim();
+      const disabled = useEngines.getState().disabled;
+      let list: EngineDef[] = q ? matchEngines(q, 5, enabledEngines()).map((h) => h.engine) : allEngines();
+      if (q && !list.length) list = [];
+      if (a.full) {
+        return ok(J(list.map((e) => ({ id: e.id, name: e.name, category: e.category, desc: e.desc, keywords: e.keywords, when: e.when, avoid: e.avoid, prompt: e.prompt, examples: e.examples.map((x) => ({ title: x.title, file: x.file, lang: x.lang, code: x.code.slice(0, 1800) })) }))));
+      }
+      return ok(J({
+        total: allEngines().length, enabled: enabledEngines().length, matched: q ? list.length : undefined,
+        engines: list.map((e) => ({ id: e.id, name: e.name, category: e.category, desc: e.desc, keywords: e.keywords.slice(0, 8), examples: e.examples.length, on: !disabled.includes(e.id) })),
+        hint: '需要完整提示词与示例时传 full:true 和对应 query；引擎命中会自动注入系统提示词，无需手动拼接。',
+      }));
+    },
+  },
+  {
+    name: 'engine_create', category: 'engine', description: '新建或更新自定义引擎并写入软件目录 engines/<id>.eng；包含触发关键词、扩展提示词和示例代码。',
+    params: {
+      properties: {
+        id: { type: 'string', description: '英文短横线 id，如 glass-card' },
+        name: { type: 'string', description: '引擎名，如 玻璃卡片' },
+        category: { type: 'string', description: 'style/color/type/motion/layout/viz/code/other', enum: ['style', 'color', 'type', 'motion', 'layout', 'viz', 'code', 'other'] },
+        desc: { type: 'string', description: '一句话说明用途' },
+        keywords: { type: 'array', items: { type: 'string' }, description: '触发关键词数组' },
+        triggers: { type: 'array', items: { type: 'string' }, description: '可选：典型用户说法' },
+        when: { type: 'string', description: '可选：何时适用' },
+        avoid: { type: 'string', description: '可选：何时别用' },
+        prompt: { type: 'string', description: '扩展提示词：具体做法要求（分条）' },
+        examples: { type: 'array', items: { type: 'object' }, description: '示例代码数组 [{title,file,lang,code}]' },
+      },
+      required: ['id', 'name', 'desc', 'keywords', 'prompt'],
+    },
+    example: '{"id":"glass-card","name":"玻璃卡片","category":"style","desc":"半透明卡片材质","keywords":["玻璃卡片","glass card"],"prompt":"1. 半透明底 + backdrop-filter blur\\n2. 高光内阴影","examples":[{"title":"基础","file":"card.css","lang":"css","code":".card{...}"}]}',
+    run: (a) => {
+      const keywords = Array.isArray(a.keywords) ? a.keywords : String(a.keywords ?? '').split(/[,，\s]+/).filter(Boolean);
+      const examples = Array.isArray(a.examples) ? a.examples : [];
+      const r = createEngineFromTool({ ...a, keywords, examples });
+      if (!r.ok) return fail(J({ error: r.error }));
+      useApp.getState().toast(`已新增引擎：${a.name}`, 'ok');
+      useApp.getState().pushAudit({ kind: 'selfmod', actor: 'AI', summary: `新增引擎 ${r.id}`, detail: `${a.name} · 关键词 ${keywords.join('、')}` });
+      return ok(J({ ok: true, id: r.id, file: `engines/${r.id}.eng`, note: '已写入引擎库与软件目录 engines/，后续命中关键词会自动生效。' }));
+    },
   },
   // ===== 用户澄清 =====
   {

@@ -33,10 +33,12 @@ export interface Message {
   providerId?: string;
   tokens?: { in: number; out: number };
   error?: string;
-  /** 子 Agent 缩进树 */
+  /** 集群成员缩进树 */
   children?: Message[];
-  /** 来源：主 Agent / 子 Agent / 集群成员 */
+  /** 来源：主 Agent / 集群成员 */
   agentName?: string;
+  /** 本条回复命中的引擎 */
+  engines?: { id: string; name: string }[];
 }
 
 export interface Session {
@@ -64,6 +66,21 @@ export interface ProviderConfig {
   enabled: boolean;
 }
 
+export type ImageProtocol = 'openai-images' | 'gemini' | 'custom-json';
+
+/** 生图模型配置：接入任意能返回透明底 PNG 的图片生成 API */
+export interface ImageModelConfig {
+  id: string;
+  name: string;
+  protocol: ImageProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /** 额外 JSON 请求字段，合并进请求体（如厂商要求的 transparent / output_format 参数） */
+  extraJson?: string;
+  enabled: boolean;
+}
+
 export interface CatalogModel {
   id: string;
   providerId: string;
@@ -78,7 +95,7 @@ export interface CatalogModel {
 export interface SkillDef {
   id: string;
   name: string;
-  category: 'code' | 'writing' | 'life';
+  category: 'code' | 'writing' | 'life' | 'motion';
   desc: string;
   positions: ('inject' | 'wrap' | 'post')[];
   tokenCost: number;
@@ -86,6 +103,8 @@ export interface SkillDef {
   defaultOn: boolean;
   inject?: string;
   builtin?: boolean;
+  /** 用户输入命中这些关键词时自动临时启用（显式关掉则尊重用户） */
+  triggers?: string[];
 }
 
 export interface AuditEntry {
@@ -151,7 +170,7 @@ export interface Settings {
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   introspectLevel: 'readonly' | 'propose' | 'direct';
   selfModPermission: 'readonly' | 'propose' | 'direct';
-  thinkingTier: 'minimal' | 'standard' | 'deep' | 'unlimited';
+  thinkingTier: 'minimal' | 'standard' | 'deep' | 'unlimited' | 'max' | 'ultra';
   thinkingTokenLimit: number;
   thinkingTimeLimitSec: number;
   autoTier: boolean;
@@ -164,6 +183,13 @@ export interface Settings {
   multiRunN: number;
   clusterMax: number;
   clusterActivePerTurn: number;
+  /** 集群跨厂商调用：ask = 先确认；allow-all = 全部允许，但较贵厂商仍需确认 */
+  clusterCrossVendor: 'ask' | 'allow-all';
+  engineEnabled: boolean;
+  themeMode: 'light' | 'dark' | 'system';
+  /** 输入坞底栏访问权限：只读 / 询问后修改 / 完全访问 */
+  accessPermission: 'readonly' | 'ask' | 'full';
+  fastMode: boolean;
   multimodalPolicy: 'auto' | 'direct' | 'toolchain';
   personaEnabled: boolean;
   personaStrength: 'light' | 'medium' | 'strong';

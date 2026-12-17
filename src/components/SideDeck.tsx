@@ -274,9 +274,17 @@ function CanvasCard({ item, zoom }: { item: CanvasItem; zoom: number }) {
   const openViewer = useWorkspace((s) => s.openViewer);
   const moveCanvas = useWorkspace((s) => s.moveCanvas);
   const removeCanvas = useWorkspace((s) => s.removeCanvas);
+  const updateCanvas = useWorkspace((s) => s.updateCanvas);
+  const [noteEdit, setNoteEdit] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(item.content ?? '');
   const dragRef = useRef<{ sx: number; sy: number; ix: number; iy: number } | null>(null);
   const img = useLocalImage(item.kind === 'image' ? item.source : undefined, item.source);
   const meta = item.kind === 'file' && item.source ? fileMeta(item.source) : null;
+  const commitNote = () => {
+    const text = noteDraft.trim();
+    updateCanvas(item.id, { content: text, title: text ? text.split('\n')[0].slice(0, 18) : item.title });
+    setNoteEdit(false);
+  };
 
   const sendToAgent = async () => {
     const payload = item.kind === 'url'
@@ -290,7 +298,7 @@ function CanvasCard({ item, zoom }: { item: CanvasItem; zoom: number }) {
   };
 
   const onDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('button, .cv-grip')) return;
+    if ((e.target as HTMLElement).closest('button, .cv-grip, textarea, input')) return;
     e.stopPropagation();
     dragRef.current = { sx: e.clientX, sy: e.clientY, ix: item.x, iy: item.y };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -311,13 +319,15 @@ function CanvasCard({ item, zoom }: { item: CanvasItem; zoom: number }) {
   return (
     <div className={`cv-item cv-${item.kind}`} style={{ left: item.x, top: item.y }} data-canvas-id={item.id}>
       <div className="cv-card" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
-        <div className="cv-preview" onDoubleClick={() => item.source && openViewer(item.source, { title: item.title })}>
+        <div className="cv-preview" onDoubleClick={() => { if (item.source) openViewer(item.source, { title: item.title }); else if (item.kind === 'note') { setNoteDraft(item.content ?? ''); setNoteEdit(true); } }}>
           {item.kind === 'image'
             ? (img.url ? <img src={img.url} alt={item.title} draggable={false} /> : <div className="cv-ph"><Icon name="image" size={22} /></div>)
             : item.kind === 'url'
               ? <div className="cv-ph cv-urlph"><Icon name="globe" size={22} /><span className="ellipsis">{item.title}</span></div>
               : item.kind === 'note'
-                ? <div className="cv-note">{item.content || item.title}</div>
+                ? (noteEdit
+                  ? <textarea className="cv-note-edit" autoFocus value={noteDraft} placeholder="写下想法或提示词…" onChange={(e) => setNoteDraft(e.target.value)} onBlur={commitNote} onKeyDown={(e) => { if (e.key === 'Escape') { setNoteEdit(false); } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitNote(); } }} />
+                  : <div className="cv-note">{item.content || item.title}</div>)
                 : <div className="cv-ph cv-fileph"><FileIconBadge path={item.source || item.title} size={38} /><span className="ellipsis">{meta?.label ?? '文件'}</span></div>}
         </div>
         <div className="cv-meta">
@@ -448,7 +458,7 @@ function CanvasPane() {
         )}
         {dragOver && <div className="cv-drop-veil">松手放到画布</div>}
       </div>
-      <div className="v-foot">拖动空白平移 · 滚轮缩放 · 点卡片图标查看 / 发给 Agent</div>
+      <div className="v-foot">拖动空白平移 · 滚轮缩放 · 双击便签编辑 · 卡片发给 Agent</div>
     </div>
   );
 }

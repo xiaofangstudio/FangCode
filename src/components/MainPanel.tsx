@@ -1,12 +1,16 @@
 // FangCode · 主区：会话流、思考状态、工具卡片、提问卡片、输入区
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp, uid } from '../core/store';
-import { sendMessage, stop, isRunning, resolveSkills, tierTokenLimit } from '../core/engine';
+import { sendMessage, stop, isRunning, resolveSkills, regenerate, rewindForEdit } from '../core/engine';
 import { SKILLS, SKILL_MAP } from '../core/skills';
-import { SNAPSHOT_MODELS } from '../core/catalog';
+import { SNAPSHOT_MODELS, allCatalogModels, detectVendor, VENDORS } from '../core/catalog';
+import { PERSONA_PACKS, neutralAvatarSvg } from '../core/persona';
 import { switchModel } from '../core/models';
+import { pickOpenCodeModel, refreshOpenCodeModels, isOpenCodeStale, OPENCODE_PROVIDER_ID } from '../core/opencode';
 import { ingestFiles, attachFromDragPayload } from '../core/attachments';
 import { readDragPayload } from '../core/workspace';
+import { baseName } from '../core/localfs';
+import { openLocalFolderAsWorkspace, leaveWorkspaceProject } from '../core/project';
 import { FileChip, extractFilePaths } from './FileChip';
 import { AppLogo, Icon } from './Icon';
 import { Markdown } from './Markdown';
@@ -17,75 +21,270 @@ import { appConfirm } from './Dialogs';
 
 const SUGGESTIONS = ['把主按钮颜色改一下', '把右栏收起来', '看热力图', '帮我选一个风格', '审查一下代码', '跑一下测试'];
 
-export function LLMHeader() {
+export function LLMHeader({ mode = 'inline' }: { mode?: 'dock' | 'inline' | 'effort' }) {
+  const isDock = mode === 'dock';
+  const isEffort = mode === 'effort';
   const activeModel = useApp((s) => s.activeModel);
   const activeProviderId = useApp((s) => s.activeProviderId);
   const providers = useApp((s) => s.providers);
   const freeModels = useApp((s) => s.freeModels);
+  const openModels = useApp((s) => s.opencodeModels);
+  const openState = useApp((s) => s.opencodeState);
+  const openError = useApp((s) => s.opencodeError);
+  const catalogAt = useApp((s) => s.catalogSnapshotAt);
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const h = (e: MouseEvent) => { if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false); };
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
     const o = () => setOpen(true);
     document.addEventListener('mousedown', h);
+    document.addEventListener('keydown', k);
     window.addEventListener('fc:model-picker', o);
-    return () => { document.removeEventListener('mousedown', h); window.removeEventListener('fc:model-picker', o); };
+    return () => { document.removeEventListener('mousedown', h); document.removeEventListener('keydown', k); window.removeEventListener('fc:model-picker', o); };
   }, []);
+  useEffect(() => { if (!open) setQuery(''); }, [open]);
+  const toggleOpen = () => {
+    const next = !open;
+    setOpen(next);
+    if (next && isOpenCodeStale()) void refreshOpenCodeModels(false);
+  };
   const provider = providers.find((p) => p.id === activeProviderId);
+  const openProvider = providers.find((p) => p.id === OPENCODE_PROVIDER_ID);
+  const hasOpenKey = !!openProvider?.apiKey;
+  const catalogModels = allCatalogModels();
+  const activeModelLabel = openModels.find((m) => m.id === activeModel)?.name ?? catalogModels.find((m) => m.id === activeModel)?.name ?? activeModel;
+  const openFree = openModels.filter((m) => m.free);
+  const openPaid = openModels.filter((m) => !m.free);
   const grouped = useMemo(() => {
     const map = new Map<string, typeof SNAPSHOT_MODELS>();
-    for (const m of SNAPSHOT_MODELS) { if (!map.has(m.provider)) map.set(m.provider, []); map.get(m.provider)!.push(m); }
+    for (const m of allCatalogModels()) { if (!map.has(m.provider)) map.set(m.provider, []); map.get(m.provider)!.push(m); }
     return Array.from(map.entries());
-  }, []);
+  }, [catalogAt]);
+  const q = query.trim().toLowerCase();
+  const hit = (name: string, id: string, extra = '') => !q || `${name} ${id} ${extra}`.toLowerCase().includes(q);
+  const providerName = (pid: string) => providers.find((p) => p.id === pid)?.name ?? ({ openrouter: 'OpenRouter 免费', opencode: 'OpenCode', google: 'Google Gemini', volc: '火山引擎（豆包）' } as Record<string, string>)[pid] ?? pid;
+  const searchHits: { key: string; id: string; name: string; pid: string; pname: string; context: number; free?: boolean; source: 'opencode' | 'catalog' | 'openrouter' }[] = [];
+  if (q) {
+    const seen = new Set<string>();
+    const add = (h: typeof searchHits[number]) => { if (!seen.has(h.key)) { seen.add(h.key); searchHits.push(h); } };
+    for (const m of openModels) if (hit(m.name, m.id, 'opencode')) add({ key: `oc:${m.id}`, id: m.id, name: m.name, pid: 'opencode', pname: 'OpenCode', context: m.context, free: m.free, source: 'opencode' });
+    for (const [pid, list] of grouped) for (const m of list) if (hit(m.name, m.id, providerName(pid))) add({ key: `cat:${pid}:${m.id}`, id: m.id, name: m.name, pid, pname: providerName(pid), context: m.context, free: m.free, source: 'catalog' });
+    for (const m of freeModels) if (hit(m.name, m.id, 'openrouter')) add({ key: `or:${m.id}`, id: m.id, name: m.name, pid: 'openrouter', pname: 'OpenRouter 免费', context: m.context, free: true, source: 'openrouter' });
+  }
+  const chooseHit = (h: typeof searchHits[number]) => {
+    if (h.source === 'opencode') pickOpenCodeModel(h.id);
+    else switchModel(h.pid, h.id);
+    setOpen(false);
+  };
   return (
-    <div ref={boxRef} style={{ position: 'relative' }}>
-      <button className="btn small" onClick={() => setOpen(!open)} data-tip="切换模型（会话保留）" data-ui="model-switch">
-        <Icon name="model" size={14} />
-        <span style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}>{activeModel}</span>
-        <span className="faint">{provider?.kind === 'mock' ? '模拟' : ''}</span>
-        <Icon name="chevron-down" size={12} />
-      </button>
+    <div ref={boxRef} className={isEffort ? 'model-dock-effort' : isDock ? 'model-dock' : 'model-dock-inline'} style={isEffort ? undefined : { position: 'relative' }}>
+      {isEffort ? (
+        <button type="button" className={`effort-model-btn ${open ? 'open' : ''}`} onClick={toggleOpen} data-tip={`选择模型 · 当前 ${activeModelLabel}`} data-ui="effort-model-picker" aria-haspopup="menu" aria-expanded={open}>
+          <span className="effort-model-name">{activeModelLabel}</span>
+          <Icon name="chevron-right" size={14} sw={1.8} />
+        </button>
+      ) : isDock ? (
+        <button className={`cx-pill model-pill ${open ? 'open' : ''}`} onClick={toggleOpen} data-tip={`切换模型 · 当前 ${activeModelLabel}`} data-ui="model-switch">
+          <Icon name="model" size={13} />
+          <span className="model-pill-name">{activeModelLabel}</span>
+          <Icon name="chevron-down" size={12} />
+        </button>
+      ) : (
+        <button className="btn small" onClick={toggleOpen} data-tip="切换模型（会话保留）" data-ui="model-switch">
+          <Icon name="model" size={14} />
+          <span style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}>{activeModelLabel}</span>
+          <span className="faint">{provider?.kind === 'mock' ? '模拟' : ''}</span>
+          <Icon name="chevron-down" size={12} />
+        </button>
+      )}
       {open && (
-        <div className="popover" style={{ top: 38, right: 0, width: 320, maxHeight: 420, overflowY: 'auto' }}>
-          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-            <span className="card-title">切换模型</span>
-            <span className="faint" style={{ fontSize: 11 }}>点一下即切换，会话保留</span>
+        <div className={`popover model-pop ${isEffort ? 'model-pop-effort' : isDock ? 'model-pop-dock' : 'model-pop-top'}`} data-ui="model-popover">
+          <div className="model-pop-head">
+            <div className="model-pop-row">
+              <span className="model-pop-title">切换模型</span>
+              <span className="model-pop-sub">点一下即切换 · 会话保留</span>
+            </div>
+            <div className="model-search-box">
+              <Icon name="search" size={13} />
+              <input className="model-search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型 / 供应商 / ID…" spellCheck={false} autoFocus={isDock || isEffort} />
+              {query && <button className="model-search-clear" onClick={() => setQuery('')} aria-label="清空搜索"><Icon name="x" size={11} /></button>}
+            </div>
           </div>
-          {grouped.map(([pid, list]) => {
-            const pname = providers.find((p) => p.id === pid)?.name ?? ({ openrouter: 'OpenRouter 免费' } as Record<string, string>)[pid] ?? pid;
-            return (
-              <div key={pid}>
-                <div className="section-label" style={{ margin: '8px 2px 4px' }}>{pname}</div>
-                {list.map((m) => (
-                  <button key={m.id} className="menu-item" onClick={() => { switchModel(pid, m.id); setOpen(false); }}>
+          <div className="model-pop-body">
+            {q ? (
+              <>
+                <div className="section-label" style={{ margin: '4px 2px 4px' }}>搜索结果 · {searchHits.length}</div>
+                {searchHits.length === 0 && <div className="faint" style={{ fontSize: 11.5, padding: '8px 4px' }}>没有匹配的模型，试试模型名或供应商名。</div>}
+                {searchHits.slice(0, 60).map((h) => (
+                  <button key={h.key} className="menu-item" onClick={() => chooseHit(h)} data-ui="model-search-row">
+                    <span className="grow">{h.name}</span>
+                    <span className="model-row-prov">{h.pname}</span>
+                    {h.free && <span className="tag signal">免费</span>}
+                    {activeModel === h.id && <Icon name="check" size={13} />}
+                  </button>
+                ))}
+              </>
+            ) : (
+              <>
+                <div className="row" style={{ justifyContent: 'space-between', margin: '2px 2px 4px' }}>
+                  <span className="section-label" style={{ margin: 0 }}>OpenCode · 直连 {openFree.length > 0 && <span className="tag signal" style={{ marginLeft: 4 }}>{openFree.length} 个免费</span>}</span>
+                  <span className="row" style={{ gap: 4 }}>
+                    {!hasOpenKey && <button className="btn small primary" data-ui="opencode-auth" onClick={() => { useApp.getState().setPanel('models'); setOpen(false); }}>授权</button>}
+                    <button className="btn small ghost" data-tip="刷新目录" onClick={() => void refreshOpenCodeModels(true)} disabled={openState === 'loading'}><Icon name="refresh" size={12} /></button>
+                  </span>
+                </div>
+                {openState === 'loading' && openModels.length === 0 && <div className="faint" style={{ fontSize: 11, padding: '4px 2px' }}>正在拉取 OpenCode 模型目录…</div>}
+                {openState === 'error' && <div className="tag warn" style={{ whiteSpace: 'normal', height: 'auto', padding: '4px 6px', marginBottom: 4 }}>目录拉取失败：{openError ?? '网络不可达'}</div>}
+                {openFree.map((m) => (
+                  <button key={m.id} className="menu-item" onClick={() => { pickOpenCodeModel(m.id); setOpen(false); }} data-ui="opencode-model">
                     <span className="grow">{m.name}</span>
-                    <span className="faint" style={{ fontSize: 11 }}>{(m.context / 1000) + 'k'}</span>
-                    {m.free && <span className="tag signal">免费</span>}
+                    {m.context > 0 && <span className="faint" style={{ fontSize: 11 }}>{Math.round(m.context / 1000) + 'k'}</span>}
+                    <span className="tag signal">免费</span>
                     {activeModel === m.id && <Icon name="check" size={13} />}
                   </button>
                 ))}
-              </div>
-            );
-          })}
-          {freeModels.length > 0 && (
-            <div>
-              <div className="section-label" style={{ margin: '8px 2px 4px' }}>OpenRouter 免费（已拉取）</div>
-              {freeModels.slice(0, 12).map((m) => (
-                <button key={m.id} className="menu-item" onClick={() => { switchModel('openrouter', m.id); setOpen(false); }}>
-                  <span className="grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.name}</span>
-                  <span className="tag signal">免费</span>
+                {openPaid.length > 0 && (
+                  <details style={{ marginTop: 2 }}>
+                    <summary className="faint" style={{ fontSize: 11, cursor: 'pointer', padding: '4px 2px' }}>付费模型（{openPaid.length}）</summary>
+                    {openPaid.map((m) => (
+                      <button key={m.id} className="menu-item" onClick={() => { pickOpenCodeModel(m.id); setOpen(false); }}>
+                        <span className="grow">{m.name}</span>
+                        {m.context > 0 && <span className="faint" style={{ fontSize: 11 }}>{Math.round(m.context / 1000) + 'k'}</span>}
+                        {activeModel === m.id && <Icon name="check" size={13} />}
+                      </button>
+                    ))}
+                  </details>
+                )}
+                {!hasOpenKey && openFree.length > 0 && (
+                  <div className="faint" style={{ fontSize: 11, padding: '4px 2px 6px', lineHeight: 1.5 }}>首次选免费模型会跳到模型面板，点“去 OpenCode 授权”登录后把 Key 粘到 OpenCode 供应商即可。</div>
+                )}
+                <div className="menu-sep" />
+                {grouped.map(([pid, list]) => (
+                  <div key={pid}>
+                    <div className="section-label" style={{ margin: '8px 2px 4px' }}>{providerName(pid)}</div>
+                    {list.map((m) => (
+                      <button key={m.id} className="menu-item" onClick={() => { switchModel(pid, m.id); setOpen(false); }}>
+                        <span className="grow">{m.name}</span>
+                        <span className="faint" style={{ fontSize: 11 }}>{(m.context / 1000) + 'k'}</span>
+                        {m.free && <span className="tag signal">免费</span>}
+                        {activeModel === m.id && <Icon name="check" size={13} />}
+                      </button>
+                    ))}
+                  </div>
+                ))}
+                {freeModels.length > 0 && (
+                  <div>
+                    <div className="section-label" style={{ margin: '8px 2px 4px' }}>OpenRouter 免费（已拉取）</div>
+                    {freeModels.slice(0, 12).map((m) => (
+                      <button key={m.id} className="menu-item" onClick={() => { switchModel('openrouter', m.id); setOpen(false); }}>
+                        <span className="grow">{m.name}</span>
+                        <span className="tag signal">免费</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="menu-sep" />
+                <button className="menu-item" onClick={() => { useApp.getState().setPanel('models'); setOpen(false); }}>
+                  <Icon name="model" size={14} />打开模型面板（目录 / 免费聚合 / 供应商）
                 </button>
-              ))}
-            </div>
-          )}
-          <div className="menu-sep" />
-          <button className="menu-item" onClick={() => { useApp.getState().setPanel('models'); setOpen(false); }}>
-            <Icon name="model" size={14} />打开模型面板（目录 / 免费聚合 / 供应商）
-          </button>
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>
   );
+}
+
+/** Ultra 档金色热力图：有机热斑 + 空洞（非网格），整片沿同一方向从左向右缓慢漂移，不随机跳点 */
+function UltraHeat({ active }: { active: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    if (!active) return;
+    const cv = ref.current; if (!cv) return;
+    const ctx = cv.getContext('2d'); if (!ctx) return;
+    const reduce = typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const STOPS: [number, number, number, number][] = [
+      [0, 46, 28, 10],
+      [0.18, 96, 54, 10],
+      [0.4, 166, 94, 12],
+      [0.6, 228, 144, 24],
+      [0.8, 255, 198, 62],
+      [1, 255, 246, 202],
+    ];
+    const heat = (v: number): [number, number, number] => {
+      let i = 1; while (i < STOPS.length - 1 && v > STOPS[i][0]) i++;
+      const a = STOPS[i - 1], b = STOPS[i];
+      const k = Math.max(0, Math.min(1, (v - a[0]) / Math.max(0.0001, b[0] - a[0])));
+      return [
+        Math.round(a[1] + (b[1] - a[1]) * k),
+        Math.round(a[2] + (b[2] - a[2]) * k),
+        Math.round(a[3] + (b[3] - a[3]) * k),
+      ];
+    };
+    // 固定种子热斑：每个热斑是一条有宽度/高度的椭圆热源，错开相位、统一向右漂移；中间自然留有空的暗区
+    const blobs: { lane: number; rx: number; ry: number; amp: number; phase: number; wob: number; wph: number; v: number }[] = [
+      { lane: 0.36, rx: 0.090, ry: 0.42, amp: 1.08, phase: 0.02, wob: 0.10, wph: 0.4, v: 1.0 },
+      { lane: 0.72, rx: 0.074, ry: 0.34, amp: 0.84, phase: 0.12, wob: 0.08, wph: 1.7, v: 0.96 },
+      { lane: 0.20, rx: 0.058, ry: 0.27, amp: 0.66, phase: 0.24, wob: 0.12, wph: 2.6, v: 1.04 },
+      { lane: 0.58, rx: 0.108, ry: 0.46, amp: 1.04, phase: 0.36, wob: 0.14, wph: 0.9, v: 0.98 },
+      { lane: 0.82, rx: 0.064, ry: 0.30, amp: 0.76, phase: 0.47, wob: 0.09, wph: 3.4, v: 1.02 },
+      { lane: 0.38, rx: 0.052, ry: 0.24, amp: 0.58, phase: 0.58, wob: 0.15, wph: 1.1, v: 0.94 },
+      { lane: 0.62, rx: 0.086, ry: 0.38, amp: 0.92, phase: 0.69, wob: 0.11, wph: 2.2, v: 1.0 },
+      { lane: 0.24, rx: 0.070, ry: 0.32, amp: 0.78, phase: 0.80, wob: 0.13, wph: 4.1, v: 0.97 },
+      { lane: 0.76, rx: 0.098, ry: 0.40, amp: 0.98, phase: 0.90, wob: 0.09, wph: 0.6, v: 1.03 },
+    ];
+    let img: ImageData | null = null;
+    const smooth = (a: number, b: number, x: number) => { const k = Math.max(0, Math.min(1, (x - a) / (b - a))); return k * k * (3 - 2 * k); };
+    const paint = (timeMs: number) => {
+      const rect = cv.getBoundingClientRect();
+      // 低分辨率场（半尺寸 / 2px 采样）再让 CSS 平滑放大：廉价但足够柔和的连续热图
+      const W = Math.max(72, Math.round(rect.width / 2)), H = Math.max(14, Math.round(rect.height / 2));
+      if (rect.width < 8 || rect.height < 8) return;
+      if (cv.width !== W || cv.height !== H || !img) { cv.width = W; cv.height = H; img = ctx.createImageData(W, H); }
+      const data = img.data;
+      const t = reduce ? 0 : timeMs / 1000;
+      for (let j = 0; j < H; j++) {
+        const ny = (j + 0.5) / H;
+        for (let i = 0; i < W; i++) {
+          const nx = (i + 0.5) / W;
+          // 轻度域扭曲：让热斑轮廓不是规整椭圆
+          const wx = nx + 0.030 * Math.sin(ny * 7.3 + 1.2) + 0.016 * Math.sin(ny * 13.1 + t * 0.22);
+          const wy = ny + 0.085 * Math.sin(nx * 8.2 + t * 0.18) + 0.035 * Math.sin(nx * 17.0 - 0.7);
+          let f = 0;
+          for (let b = 0; b < blobs.length; b++) {
+            const bl = blobs[b];
+            let p = bl.phase + t * 0.05 * bl.v;
+            p -= Math.floor(p);
+            const bx = -0.16 + 1.32 * p;
+            const dx = (wx - bx) / bl.rx;
+            if (dx > 2.4 || dx < -2.4) continue;
+            const lane = bl.lane + bl.wob * Math.sin(p * 6.283 + bl.wph);
+            const dy = (wy - lane) / bl.ry;
+            f += bl.amp * Math.exp(-(dx * dx + dy * dy));
+          }
+          // 边缘淡入淡出，热斑从左边进入、从右边离开，无跳点
+          f *= smooth(0, 0.10, nx) * smooth(0, 0.10, 1 - nx);
+          // 连续扰动：热脊把相邻热斑连成不规则岛，并留出暗空洞
+          f += 0.10 * Math.sin(nx * 21 - ny * 6 + t * 0.4) * Math.sin(ny * 9 + 1.3) * smooth(0.08, 0.25, nx) * smooth(0.08, 0.25, 1 - nx);
+          let v = (f - 0.30) / 0.86;
+          v = v <= 0 ? 0 : v >= 1 ? 1 : v;
+          v = v * v * (3 - 2 * v);
+          const [r, g, bl2] = heat(v);
+          const k = (j * W + i) * 4;
+          data[k] = r; data[k + 1] = g; data[k + 2] = bl2; data[k + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    };
+    paint(performance.now());
+    if (reduce) return;
+    const timer = window.setInterval(() => paint(performance.now()), 50);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return <canvas ref={ref} className="ultra-heat-canvas" aria-hidden="true" />;
 }
 
 export function Composer() {
@@ -101,32 +300,129 @@ export function Composer() {
   const [skillPop, setSkillPop] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   const effortRef = useRef<HTMLDivElement>(null);
+  const workspaceRoot = useApp((s) => s.workspaceRoot);
+  const projectName = useApp((s) => s.project);
+  const accessPermission = useApp((s) => s.settings.accessPermission);
+  const ctxUsed = useApp((s) => {
+    const sess = s.sessions.find((x) => x.id === s.activeSessionId);
+    return sess ? sess.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) : 0;
+  });
+  const ctxPct = Math.max(0, Math.min(999, Math.round((ctxUsed / Math.max(1, settings.maxContext)) * 100)));
+  const [accessOpen, setAccessOpen] = useState(false);
+  const accessRef = useRef<HTMLDivElement>(null);
+  const [projBusy, setProjBusy] = useState(false);
+  const ACCESS_OPTS = [
+    { id: 'readonly', label: '只读访问', desc: '只能读取文件和内置技能资源；禁止写入、执行命令和自改', icon: 'lock' },
+    { id: 'ask', label: '询问后修改', desc: '每次写入文件、执行命令、释放技能或自改前弹窗确认', icon: 'shield' },
+    { id: 'full', label: '完全访问', desc: '直接写入项目、执行白名单命令与释放内置技能文件，不再逐次确认', icon: 'unlock' },
+  ] as const;
+  const currentAccess = ACCESS_OPTS.find((x) => x.id === accessPermission) ?? ACCESS_OPTS[1];
+  const chooseProject = async () => {
+    if (projBusy) return;
+    setProjBusy(true);
+    try { await openLocalFolderAsWorkspace(); } finally { setProjBusy(false); }
+  };
+  const effortTrackRef = useRef<HTMLDivElement>(null);
+  const effortDragging = useRef(false);
+  const [dragPct, setDragPct] = useState<number | null>(null);
+  const [effortDraggingUi, setEffortDraggingUi] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
+  const vaultFiles = useApp((s) => s.vaultFiles);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const mentionMatch = /(?:^|\s)@([^\s@]*)$/.exec(text);
+  const mentionList = mentionMatch && !running ? Object.keys(vaultFiles).filter((p) => p.toLowerCase().includes(mentionMatch[1].toLowerCase())).slice(0, 8) : [];
+  const applyMention = (path: string) => {
+    setText((t) => t.replace(/(?:^|\s)@[^\s@]*$/, (m) => (m.startsWith(' ') ? ' ' : '') + '@' + path + ' '));
+    setMentionIdx(0);
+    requestAnimationFrame(() => taRef.current?.focus());
+  };
   const slashMatch = /^\/(\S*)$/.exec(text);
   const CMDS: [string, string, string, () => void][] = [
     ['new', '新会话', 'Ctrl N', () => useApp.getState().newSession()],
     ['clear', '清空当前会话', '', () => { if (isRunning()) { useApp.getState().toast('正在执行，先停止再清空', 'warn'); return; } const s = useApp.getState(); s.updateSession(s.activeSessionId, { messages: [] }); }],
-    ['model', '切换模型', '', () => window.dispatchEvent(new Event('fc:model-picker'))],
+    ['model', '切换模型', '', () => { setEffortOpen(true); window.setTimeout(() => window.dispatchEvent(new Event('fc:model-picker')), 80); }],
     ['settings', '打开设置', '', () => { const s = useApp.getState(); s.setPanel('settings'); s.setLayout({ leftVisible: true }); }],
     ['stop', '停止当前任务', 'Esc', () => stop()],
   ];
   const slashList = slashMatch ? CMDS.filter(([id]) => id.startsWith(slashMatch[1].toLowerCase())) : [];
   const runCmd = (id: string, fn: () => void) => { setText(''); setSlashIdx(0); fn(); void id; };
   useEffect(() => {
-    const h = (e: MouseEvent) => { if (effortRef.current && !effortRef.current.contains(e.target as Node)) setEffortOpen(false); };
+    const h = (e: MouseEvent) => {
+      if (effortRef.current && !effortRef.current.contains(e.target as Node)) setEffortOpen(false);
+      if (accessRef.current && !accessRef.current.contains(e.target as Node)) setAccessOpen(false);
+    };
+    const fill = (e: Event) => {
+      const t = (e as CustomEvent).detail?.text ?? '';
+      setText(t);
+      requestAnimationFrame(() => {
+        const el = taRef.current; if (!el) return;
+        el.focus(); el.setSelectionRange(t.length, t.length);
+        let fixed = 0; try { fixed = Number(localStorage.getItem('fangcode:input-h') || 0) || 0; } catch { /* ignore */ }
+        if (!fixed) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; }
+      });
+    };
+    const focus = () => requestAnimationFrame(() => taRef.current?.focus());
     document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
+    window.addEventListener('fc:composer-fill', fill);
+    window.addEventListener('fc:composer-focus', focus);
+    return () => { document.removeEventListener('mousedown', h); window.removeEventListener('fc:composer-fill', fill); window.removeEventListener('fc:composer-focus', focus); };
   }, []);
-  const TIERS = [['minimal', '极简'], ['standard', '标准'], ['deep', '深度'], ['unlimited', '不限']] as const;
+  const TIERS = [['minimal', '轻度'], ['standard', '中'], ['deep', '高'], ['unlimited', '极高'], ['max', '最高'], ['ultra', 'Ultra']] as const;
   const tierIdx = Math.max(0, TIERS.findIndex((t) => t[0] === settings.thinkingTier));
-  const TIER_DESC = ['最快，几乎不思考', '日常默认', '多花时间推理', '不设上限'] as const;
-  const setTier = (id: typeof TIERS[number][0]) => { useApp.getState().setSettings({ thinkingTier: id, thinkingTokenLimit: tierTokenLimit(id) || settings.thinkingTokenLimit }); };
-  const skillList = SKILLS.filter((k) => activeSkills.has(k.id));
+  const setTier = (id: typeof TIERS[number][0]) => {
+    const token = id === 'minimal' ? 512 : id === 'standard' ? 2000 : id === 'deep' ? 8000 : 0;
+    useApp.getState().setSettings({ thinkingTier: id, thinkingTokenLimit: token, autoTier: false });
+  };
+  const isUltra = settings.thinkingTier === 'ultra';
+  const effortPct = tierIdx / (TIERS.length - 1);
+  const shownPct = dragPct ?? effortPct;
+  const effortPos = `calc(16px + (100% - 32px) * ${shownPct})`;
+  // 填充/高光要铺到拇指外缘，否则最右端（或最左端）会露出一截未填充的轨道
+  const effortFill = `calc(32px + (100% - 32px) * ${shownPct})`;
+  const effortPctFromX = (clientX: number): number => {
+    const el = effortTrackRef.current; if (!el) return effortPct;
+    const r = el.getBoundingClientRect();
+    const pad = 16;
+    const usable = Math.max(1, r.width - pad * 2);
+    return Math.max(0, Math.min(1, (clientX - r.left - pad) / usable));
+  };
+  const effortApplyX = (clientX: number) => {
+    const pct = effortPctFromX(clientX);
+    setDragPct(pct);
+    const id = TIERS[Math.round(pct * (TIERS.length - 1))][0];
+    if (id !== settings.thinkingTier) setTier(id);
+  };
+  const endEffortDrag = (e: React.PointerEvent) => {
+    if (!effortDragging.current) return;
+    effortDragging.current = false;
+    setEffortDraggingUi(false);
+    setDragPct(null);
+    try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  };
+  const effortKey = (e: React.KeyboardEvent) => {
+    setDragPct(null);
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); if (tierIdx > 0) setTier(TIERS[tierIdx - 1][0]); }
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); if (tierIdx < TIERS.length - 1) setTier(TIERS[tierIdx + 1][0]); }
+    else if (e.key === 'Home') { e.preventDefault(); setTier(TIERS[0][0]); }
+    else if (e.key === 'End') { e.preventDefault(); setTier(TIERS[TIERS.length - 1][0]); }
+  };
+    const skillList = SKILLS.filter((k) => activeSkills.has(k.id));
   const totalCost = skillList.reduce((n, k) => n + k.tokenCost, 0);
   const fileRef = useRef<HTMLInputElement>(null);
   const [inputH, setInputH] = useState<number>(() => { try { return Number(localStorage.getItem('fangcode:input-h') || 0) || 0; } catch { return 0; } });
   const resizeRef = useRef<{ sy: number; sh: number } | null>(null);
   const [payloadOver, setPayloadOver] = useState(false);
+  const [listening, setListening] = useState(false);
+  const recRef = useRef<any>(null);
+  const listeningRef = useRef(false);
+  const voiceBaseRef = useRef('');
+  const voiceSegRef = useRef('');
+  const voiceRestartRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    listeningRef.current = false;
+    if (voiceRestartRef.current) window.clearTimeout(voiceRestartRef.current);
+    try { recRef.current?.abort?.(); } catch { /* ignore */ }
+  }, []);
   useEffect(() => { try { localStorage.setItem('fangcode:input-h', String(inputH)); } catch { /* ignore */ } }, [inputH]);
 
   const gripDown = (e: React.PointerEvent) => {
@@ -185,13 +481,72 @@ export function Composer() {
   };
 
   const voice = () => {
+    if (listeningRef.current) {
+      listeningRef.current = false;
+      if (voiceRestartRef.current) { window.clearTimeout(voiceRestartRef.current); voiceRestartRef.current = null; }
+      try { recRef.current?.stop?.(); } catch { /* ignore */ }
+      recRef.current = null;
+      setListening(false);
+      return;
+    }
     const SR = (window as any).webkitSpeechRecognition || (window as any).SpeechRecognition;
-    if (!SR) { useApp.getState().toast('当前运行时没有本地语音识别接口（需 Tauri 外壳的 whisper.cpp）；可先手动输入，或切换到在线识别方案', 'warn'); return; }
-    const rec = new SR(); rec.lang = 'zh-CN'; rec.interimResults = true; rec.continuous = false;
-    rec.onresult = (ev: any) => { let t = ''; for (let i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript; setText((p) => (p ? p + ' ' : '') + t); };
-    rec.onerror = () => useApp.getState().toast('语音识别失败：检查麦克风权限后重试', 'warn');
-    rec.start();
-    useApp.getState().toast('开始收音（转写文本直接进输入框，不自动发送）', 'info');
+    if (!SR) { useApp.getState().toast('当前运行时没有语音识别接口（需 Tauri 外壳的 whisper.cpp）；可先手动输入，或切换到在线识别方案', 'warn'); return; }
+    try {
+      const rec = new SR();
+      recRef.current = rec;
+      listeningRef.current = true;
+      voiceBaseRef.current = text.trimEnd();
+      voiceSegRef.current = '';
+      const navLang = (navigator.language || 'zh-CN');
+      rec.lang = navLang.toLowerCase().startsWith('zh') ? 'zh-CN' : navLang;
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 5;
+      rec.onresult = (ev: any) => {
+        let transcript = '';
+        for (let i = 0; i < ev.results.length; i++) {
+          const res = ev.results[i];
+          let best = res[0];
+          for (let j = 1; j < res.length; j++) {
+            if ((res[j]?.confidence ?? 0) > (best?.confidence ?? 0)) best = res[j];
+          }
+          transcript += best?.transcript ?? '';
+        }
+        const cleaned = transcript.replace(/\s+/g, ' ').trim();
+        voiceSegRef.current = cleaned;
+        const base = voiceBaseRef.current;
+        setText(base ? (cleaned ? base + ' ' + cleaned : base) : cleaned);
+      };
+      rec.onerror = (ev: any) => {
+        const err = ev?.error;
+        if (err === 'no-speech' || err === 'aborted') return;
+        listeningRef.current = false;
+        setListening(false);
+        if (err === 'not-allowed' || err === 'service-not-allowed') useApp.getState().toast('麦克风权限被拒绝：请在系统设置允许 FangCode 使用麦克风', 'warn');
+        else if (err === 'network') useApp.getState().toast('语音识别网络不可用：请检查网络后重试', 'warn');
+        else useApp.getState().toast('语音识别失败：请靠近麦克风重试', 'warn');
+      };
+      rec.onend = () => {
+        if (!listeningRef.current || !recRef.current) { setListening(false); return; }
+        // 分段续听：把上一段识别结果并入基准文本，避免重启后覆盖已说内容
+        if (voiceSegRef.current) {
+          const b = voiceBaseRef.current;
+          voiceBaseRef.current = b ? b + ' ' + voiceSegRef.current : voiceSegRef.current;
+          voiceSegRef.current = '';
+        }
+        voiceRestartRef.current = window.setTimeout(() => {
+          if (!listeningRef.current || !recRef.current) return;
+          try { recRef.current.start(); } catch { /* ignore */ }
+        }, 180);
+      };
+      rec.start();
+      setListening(true);
+      useApp.getState().toast('开始听写：说话内容实时进输入框，再点一次麦克风结束', 'info');
+    } catch {
+      listeningRef.current = false;
+      setListening(false);
+      useApp.getState().toast('无法启动语音识别：请检查麦克风占用与权限', 'warn');
+    }
   };
 
   return (
@@ -215,6 +570,34 @@ export function Composer() {
           ))}
         </div>
       )}
+      <div className="scope-bar" data-ui="scope-bar">
+        <div className="scope-tabs">
+          <button
+            type="button"
+            className={`scope-tab ${!workspaceRoot ? 'on' : ''}`}
+            data-ui="scope-this-pc"
+            data-tip="不绑定项目文件夹，直接在这台电脑上工作"
+            onClick={() => { if (workspaceRoot) leaveWorkspaceProject(); }}
+          >
+            <Icon name="monitor" size={14} /><span>此计算机</span>
+          </button>
+          <button
+            type="button"
+            className={`scope-tab ${workspaceRoot ? 'on' : ''}`}
+            data-ui="scope-pick-project"
+            data-tip={workspaceRoot ? `当前项目：${workspaceRoot} · 点击切换项目` : '选择一个项目文件夹作为工作区'}
+            onClick={() => void chooseProject()}
+          >
+            <Icon name="folder" size={14} /><span className="ellipsis scope-project-name">{workspaceRoot ? `项目 · ${projectName || baseName(workspaceRoot)}` : projBusy ? '选择中…' : '选择项目'}</span>
+          </button>
+          {workspaceRoot && (
+            <button type="button" className="scope-clear" data-ui="scope-clear" data-tip="退出项目，回到此计算机" aria-label="退出项目" onClick={() => leaveWorkspaceProject()}>
+              <Icon name="x" size={12} />
+            </button>
+          )}
+        </div>
+        {workspaceRoot && <span className="scope-path ellipsis" title={workspaceRoot}>{workspaceRoot}</span>}
+      </div>
       <div className="dock">
         <div className="composer">
           {slashList.length > 0 && (
@@ -224,6 +607,18 @@ export function Composer() {
                   <span className="slash-key">/{id}</span>
                   <span className="grow">{label}</span>
                   {key && <kbd>{key}</kbd>}
+                </button>
+              ))}
+            </div>
+          )}
+          {mentionList.length > 0 && slashList.length === 0 && (
+            <div className="slash-pop mention-pop" data-ui="mention-pop">
+              <div className="mention-head">引用工作区文件</div>
+              {mentionList.map((p, i) => (
+                <button key={p} type="button" className={`slash-item ${i === Math.min(mentionIdx, mentionList.length - 1) ? 'on' : ''}`} onMouseEnter={() => setMentionIdx(i)} onMouseDown={(e) => { e.preventDefault(); applyMention(p); }}>
+                  <Icon name="file-text" size={13} />
+                  <span className="grow ellipsis">{baseName(p)}</span>
+                  <span className="mention-dir ellipsis">{p}</span>
                 </button>
               ))}
             </div>
@@ -252,8 +647,15 @@ export function Composer() {
             style={inputH > 0 ? { height: inputH } : undefined}
             value={text}
             placeholder={running ? '正在执行… Esc 停止，或继续输入下一条' : '给 FangCode 发消息…'}
-            onChange={(e) => { setText(e.target.value); setSlashIdx(0); const el = e.target; if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } }}
+            onPaste={(e) => { const files = Array.from(e.clipboardData?.files ?? []); if (files.length) { e.preventDefault(); void addFiles(files); } }}
+            onChange={(e) => { setText(e.target.value); setSlashIdx(0); setMentionIdx(0); const el = e.target; if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } }}
             onKeyDown={(e) => {
+              if (mentionList.length > 0 && slashList.length === 0) {
+                if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionList.length); return; }
+                if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionList.length) % mentionList.length); return; }
+                if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applyMention(mentionList[Math.min(mentionIdx, mentionList.length - 1)]); return; }
+                if (e.key === 'Escape') { e.preventDefault(); setText((t) => t.replace(/(?:^|\s)@[^\s@]*$/, '')); return; }
+              }
               if (slashList.length > 0) {
                 if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIdx((i) => (i + 1) % slashList.length); return; }
                 if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i - 1 + slashList.length) % slashList.length); return; }
@@ -267,39 +669,151 @@ export function Composer() {
           </div>
           <div className="dock-bar">
             <div className="cx-effort" ref={effortRef}>
-              <button className={`cx-pill ${effortOpen ? 'open' : ''}`} onClick={() => setEffortOpen(!effortOpen)} data-tip="思考档位" data-ui="effort-btn">
+              <button className={`cx-pill effort-pill ${effortOpen ? 'open' : ''}`} onClick={() => setEffortOpen(!effortOpen)} data-tip="思考档位、模型与高速模式" data-ui="effort-btn">
                 <span>思考 · {TIERS[tierIdx][1]}</span>
+                {settings.fastMode && <span className="effort-fast-on" data-tip="高速模式已开启"><Icon name="zap" size={11} />2×</span>}
                 <Icon name="chevron-down" size={11} />
               </button>
               {effortOpen && (
-                <div className="effort-pop" data-ui="effort-pop" role="radiogroup" aria-label="思考档位">
-                  <div className="effort-head"><span>思考强度</span></div>
-                  <div className="effort-list">
-                    {TIERS.map(([id, label], i) => {
-                      const on = settings.thinkingTier === id;
-                      return (
-                        <button key={id} type="button" role="radio" aria-checked={on} className={`effort-item ${on ? 'on' : ''}`} onClick={() => setTier(id)}>
-                          <span className="effort-bars" aria-hidden="true">
-                            {[0, 1, 2].map((b) => <i key={b} className={b <= i ? 'lit' : ''} style={{ height: 5 + b * 4 }} />)}
-                          </span>
-                          <span className="effort-name">{label}</span>
-                          <span className="effort-desc">{TIER_DESC[i]}</span>
-                          {on && <Icon name="check" size={13} />}
-                        </button>
-                      );
-                    })}
+                <div className={`effort-pop effort-card ${isUltra ? 'is-ultra' : ''} ${settings.fastMode ? 'is-fast' : ''}`} data-ui="effort-pop" role="dialog" aria-label="思考档位">
+                  <div className="effort-top">
+                    <button
+                      type="button"
+                      className={`effort-fast-btn ${settings.fastMode ? 'on' : ''}`}
+                      data-ui="fast-btn"
+                      data-tip={settings.fastMode ? '高速模式已开启：速度约 2×，用量增加 · 点击关闭' : '高速模式：速度约 2×，用量增加'}
+                      aria-label="高速模式"
+                      aria-pressed={!!settings.fastMode}
+                      onClick={() => {
+                        const next = !settings.fastMode;
+                        useApp.getState().setSettings({ fastMode: next });
+                        useApp.getState().toast(next ? '高速模式已开启：响应速度约 2×，用量按 2× 记录' : '高速模式已关闭', next ? 'ok' : 'info');
+                      }}
+                    >
+                      <Icon name="zap" size={16} sw={1.9} />
+                    </button>
+                    <button
+                      type="button"
+                      className="effort-level-btn"
+                      data-ui="effort-level-pill"
+                      data-tip="点击切换下一档"
+                      onClick={() => { setDragPct(null); setTier(TIERS[(tierIdx + 1) % TIERS.length][0]); }}
+                    >
+                      <span key={settings.thinkingTier} className="effort-level-text">{TIERS[tierIdx][1]}</span>
+                      <Icon name="chevron-right" size={13} sw={1.9} />
+                    </button>
+                    <button type="button" className="effort-reset" data-ui="effort-reset" data-tip="重置为中" aria-label="重置为中" onClick={() => { setDragPct(null); setTier('standard'); }}>
+                      <Icon name="refresh" size={16} sw={1.9} />
+                    </button>
                   </div>
-                  <div className="effort-meta">token {settings.thinkingTokenLimit > 0 ? `${settings.thinkingTokenLimit / 1000}k` : '不限'} · 时长 {settings.thinkingTimeLimitSec}s</div>
+                  <div className="effort-model-row">
+                    <LLMHeader mode="effort" />
+                  </div>
+                  <div
+                    className={`effort-slider ${effortDraggingUi ? 'dragging' : ''}`}
+                    data-ui="effort-slider"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="思考强度"
+                    aria-valuemin={0}
+                    aria-valuemax={TIERS.length - 1}
+                    aria-valuenow={tierIdx}
+                    aria-valuetext={TIERS[tierIdx][1]}
+                    onPointerDown={(e) => {
+                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                      effortDragging.current = true;
+                      setEffortDraggingUi(true);
+                      effortApplyX(e.clientX);
+                    }}
+                    onPointerMove={(e) => { if (effortDragging.current) effortApplyX(e.clientX); }}
+                    onPointerUp={endEffortDrag}
+                    onPointerCancel={endEffortDrag}
+                    onKeyDown={effortKey}
+                  >
+                    <div className="effort-track" ref={effortTrackRef} aria-hidden="true">
+                      <div className="effort-rail">
+                        <div className="effort-fill" style={{ width: effortFill }}>
+                          <span className={`ultra-heat ${isUltra ? 'on' : ''}`}>
+                            <UltraHeat active={isUltra} />
+                          </span>
+                        </div>
+                        <div className="effort-fill-shine" style={{ width: effortFill }} />
+                      </div>
+                      {TIERS.map(([id, label], i) => {
+                        const p = i / (TIERS.length - 1);
+                        return (
+                          <span
+                            key={id}
+                            className={`effort-dot ${i <= tierIdx ? 'in' : ''} ${i === tierIdx ? 'cur' : ''}`}
+                            style={{ left: `calc(16px + (100% - 32px) * ${p})` }}
+                            data-label={label}
+                          />
+                        );
+                      })}
+                      <span className="effort-thumb" style={{ left: effortPos }} />
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
             <button className={`cx-pill ${skillPop ? 'open' : ''}`} onClick={() => setSkillPop(!skillPop)} data-tip="已启用技能" data-ui="skill-capsule">
               <Icon name="skills" size={13} /><span>技能</span><span className="cx-num">{skillList.length}</span>
             </button>
+            <div className="access-wrap" ref={accessRef}>
+              <button
+                type="button"
+                className={`cx-pill access-pill ${accessPermission} ${accessOpen ? 'open' : ''}`}
+                data-ui="access-btn"
+                data-tip="访问权限：只读 / 询问后修改 / 完全访问"
+                aria-haspopup="menu"
+                aria-expanded={accessOpen}
+                onClick={() => setAccessOpen((v) => !v)}
+              >
+                {accessPermission === 'full' ? <span className="access-plus">+</span> : <Icon name={currentAccess.icon} size={12} />}
+                <span>{currentAccess.label}</span>
+                <Icon name="chevron-down" size={10} />
+              </button>
+              {accessOpen && (
+                <div className="popover access-pop" data-ui="access-pop" role="menu" aria-label="访问权限">
+                  <div className="access-pop-head"><b>访问权限</b><span>控制 AI 能否写入项目与执行命令</span></div>
+                  {ACCESS_OPTS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`access-opt ${accessPermission === opt.id ? 'on' : ''}`}
+                      data-ui={`access-opt-${opt.id}`}
+                      onClick={() => {
+                        useApp.getState().setSettings({ accessPermission: opt.id });
+                        setAccessOpen(false);
+                        useApp.getState().toast(opt.id === 'readonly' ? '访问权限：只读访问（禁止写入与执行命令）' : opt.id === 'ask' ? '访问权限：询问后修改（每次写入或执行命令前确认）' : '访问权限：完全访问（写入与白名单命令直接执行）', opt.id === 'full' ? 'warn' : 'info');
+                      }}
+                    >
+                      <span className="access-opt-icon"><Icon name={opt.icon} size={14} /></span>
+                      <span className="access-opt-text"><b>{opt.label}</b><small>{opt.desc}</small></span>
+                      {accessPermission === opt.id && <Icon name="check" size={13} />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div
+              className={`ctx-meter ${ctxPct >= 100 ? 'over' : ctxPct >= Math.round(settings.compressThreshold * 100) ? 'warn' : ''}`}
+              data-ui="ctx-meter"
+              data-tip={`上下文约 ${ctxUsed.toLocaleString()} / ${settings.maxContext.toLocaleString()} tok（${ctxPct}%）· 超过 ${Math.round(settings.compressThreshold * 100)}% 自动压缩`}
+              aria-label={`上下文占用 ${ctxPct}%`}
+            >
+              <span className="ctx-ring" style={{ ['--p' as any]: `${Math.min(100, ctxPct)}%` }} />
+              <span className="ctx-label">ctx {ctxPct}%</span>
+            </div>
             <span className="grow" />
+            {listening && (
+              <span className="voice-live" data-ui="voice-live" aria-live="polite">
+                <span className="voice-bars" aria-hidden="true"><i /><i /><i /></span>听写中
+              </span>
+            )}
             {text.length > 0 && <span className="composer-count">{text.length}</span>}
             <button className="dock-icon" onClick={() => fileRef.current?.click()} data-tip="添加附件"><Icon name="paperclip" size={15} /></button>
-            <button className="dock-icon" onClick={voice} data-tip="语音输入"><Icon name="mic" size={15} /></button>
+            <button className={`dock-icon voice-btn ${listening ? 'listening' : ''}`} onClick={voice} data-tip={listening ? '停止听写' : '语音输入'} data-ui="voice-btn" aria-label={listening ? '停止语音输入' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={15} /></button>
             <button className={`dock-send ${running ? 'stop' : ''}`} onClick={submit} disabled={!running && !text.trim() && !attachments.length} data-tip={running ? '停止（Esc）' : '发送（Enter）'} data-ui="send-btn" aria-label={running ? '停止' : '发送'}>
               <Icon name={running ? 'stop' : 'send'} size={15} />
             </button>
@@ -312,12 +826,20 @@ export function Composer() {
   );
 }
 
-function MessageView({ sessionId, msg, isLast, running }: { sessionId: string; msg: any; isLast: boolean; running: boolean }) {
+function MessageView({ sessionId, msg, isLast, running, continuation }: { sessionId: string; msg: any; isLast: boolean; running: boolean; continuation?: boolean }) {
   const variant = useApp((s) => s.settings.thinkingVariant);
   const gateSec = useApp((s) => s.settings.thinkingTimeLimitSec);
   const vaultFiles = useApp((s) => s.vaultFiles);
-  const personaOn = useApp((s) => s.settings.personaEnabled);
-  const vendor = useApp((s) => s.settings.personaVendor);
+  const activeModel = useApp((s) => s.activeModel);
+  const activeProviderId = useApp((s) => s.activeProviderId);
+  const providers = useApp((s) => s.providers);
+  // 头像与人格跟随本条回复所用模型/API 的厂商；不同厂商固定不同人格，不共用全局人格
+  const msgModel = msg.model ?? activeModel;
+  const msgProviderId = msg.providerId ?? activeProviderId;
+  const msgProvider = providers.find((p) => p.id === msgProviderId);
+  const vendor = detectVendor(msgModel, msgProvider?.name ?? '', msgProviderId);
+  const pack = PERSONA_PACKS[vendor] ?? PERSONA_PACKS.custom;
+  const vendorLabel = VENDORS.find((v) => v.id === vendor)?.name ?? '自定义端点';
   const name = msg.agentName ?? 'FangCode';
   if (msg.role === 'user') {
     return (
@@ -327,24 +849,43 @@ function MessageView({ sessionId, msg, isLast, running }: { sessionId: string; m
           <span className="faint" style={{ fontSize: 11 }}>你</span>
         </div>
         <div className="bubble">{msg.content}</div>
+        {!running && (
+          <div className="msg-actions" data-ui="msg-actions-user">
+            <button className="msg-act" onClick={() => void copyPlain(msg.content)}><Icon name="copy" size={12} />复制</button>
+            <button className="msg-act" onClick={() => { const t = rewindForEdit(sessionId, msg.id); if (t || t === '') window.dispatchEvent(new CustomEvent('fc:composer-fill', { detail: { text: t } })); }}><Icon name="edit" size={12} />编辑重发</button>
+          </div>
+        )}
       </div>
     );
   }
   const streaming = isLast && running;
   const msgFiles = !streaming && msg.content ? extractFilePaths(msg.content, vaultFiles) : [];
   return (
-    <div className="msg msg-assistant" data-ui="msg-assistant">
-      <div className="msg-head">
-        <span className="msg-avatar">{personaOn && vendor !== 'custom' ? '娘' : 'F'}</span>
-        <span style={{ fontWeight: 600, color: 'var(--g-100)' }}>{name}</span>
-        <span className="tag">{msg.model ?? ''}</span>
-        {msg.tokens && <span className="tag">{msg.tokens.in + msg.tokens.out} tok</span>}
-        {msg.thinking?.truncatedBy && msg.thinking.truncatedBy !== 'user' && <span className="tag warn">思考被截断</span>}
-      </div>
-      {msg.thinking && msg.thinking.active && (
-        <div className="think"><ThinkingLive thinking={msg.thinking} variant={variant} gateSec={gateSec} /></div>
+    <div className={`msg msg-assistant ${continuation ? 'continuation' : ''}`} data-ui="msg-assistant">
+      {!continuation && (
+        <div className="msg-head">
+          <span className="msg-avatar persona-avatar" data-ui="msg-persona-avatar" data-tip={`${vendorLabel} · 固定人格「${pack.name}」`}>
+            {pack.avatarFile ? (
+              <img
+                src={pack.avatarFile}
+                alt={pack.name}
+                onError={(e) => { const el = e.currentTarget; el.style.display = 'none'; el.insertAdjacentHTML('afterend', `<span class="persona-fallback">${neutralAvatarSvg()}</span>`); }}
+              />
+            ) : <span className="persona-fallback" dangerouslySetInnerHTML={{ __html: neutralAvatarSvg() }} />}
+          </span>
+          <span style={{ fontWeight: 600, color: 'var(--g-100)' }}>{name}</span>
+          {msg.model && <span className="msg-model-sub" data-ui="msg-model-tag" data-tip={`本条回复：${msg.model}${msgProvider?.name ? ` · ${msgProvider.name}` : ''}`}>{msg.model}</span>}
+          {msg.tokens && <span className="tag">{msg.tokens.in + msg.tokens.out} tok</span>}
+          {msg.thinking?.truncatedBy && msg.thinking.truncatedBy !== 'user' && <span className="tag warn">思考被截断</span>}
+          {msg.engines?.map((e: { id: string; name: string }) => (
+            <span key={e.id} className="tag signal" data-ui="engine-chip" data-tip="本回复命中了 FangCode 引擎"><Icon name="sparkles" size={11} />{e.name}</span>
+          ))}
+        </div>
       )}
-      {msg.thinking && !msg.thinking.active && (
+      {msg.thinking && msg.thinking.active && (
+        <div className="think"><ThinkingLive thinking={msg.thinking} variant={variant} gateSec={gateSec} vendor={vendor} /></div>
+      )}
+      {msg.thinking && !msg.thinking.active && !continuation && (
         <ThinkingDone thinking={msg.thinking} variant={variant} gateSec={gateSec} />
       )}
       {msg.toolCalls?.length > 0 && (
@@ -360,8 +901,24 @@ function MessageView({ sessionId, msg, isLast, running }: { sessionId: string; m
       )}
       {streaming && !msg.content && !msg.thinking?.active && <span className="cursor-blink" style={{ marginLeft: 30 }} />}
       {msg.error && <div className="msg-error" style={{ marginLeft: 30 }}>{msg.error}</div>}
+      {isLast && !running && (msg.content || msg.error) && (
+        <div className="msg-actions" data-ui="msg-actions-assistant">
+          <button className="msg-act" onClick={() => void copyPlain(msg.content || '')}><Icon name="copy" size={12} />复制</button>
+          <button className="msg-act" onClick={() => void regenerate(sessionId)}><Icon name="refresh" size={12} />重新生成</button>
+        </div>
+      )}
     </div>
   );
+}
+
+async function copyPlain(t: string): Promise<void> {
+  if (!t) return;
+  try { await navigator.clipboard.writeText(t); }
+  catch {
+    const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch { /* ignore */ } ta.remove();
+  }
+  useApp.getState().toast('已复制', 'ok');
 }
 
 export function MainPanel() {
@@ -379,12 +936,20 @@ export function MainPanel() {
   }, [session.messages]);
   const sessionAsks = asks.filter((a) => a.ts >= lastUserTs && a.ts > 0);
 
+  const askKey = sessionAsks.map((a) => a.id).join(',');
   useEffect(() => {
     const el = convRef.current;
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 240;
-    if (nearBottom || running) el.scrollTop = el.scrollHeight;
-  }, [session.messages.length, session.messages[session.messages.length - 1]?.content?.length, session.messages[session.messages.length - 1]?.toolCalls?.length, running, sessionAsks.length]);
+    const pendingAsk = sessionAsks.some((a) => a.status === 'pending');
+    if (!nearBottom && !running && !pendingAsk) return;
+    // 等一帧布局稳定（提问卡/工具卡展开后高度会变），两次校准到底部
+    el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(() => {
+      if (convRef.current) convRef.current.scrollTop = convRef.current.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [session.messages.length, session.messages[session.messages.length - 1]?.content?.length, session.messages[session.messages.length - 1]?.toolCalls?.length, running, askKey]);
 
   const drop = async (e: React.DragEvent) => {
     e.preventDefault(); setDragging(false);
@@ -417,7 +982,7 @@ export function MainPanel() {
     <main className="main" data-ui="main" onDragOver={(e) => { e.preventDefault(); if (!dragging) setDragging(true); }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }} onDrop={(e) => void drop(e)}>
       {dragging && <div className="drop-veil">松开鼠标加入附件</div>}
       <div className="conv" ref={convRef} data-ui="conv">
-        <div className="conv-inner">
+        <div className="conv-inner" key={session.id} data-ui="conv-inner">
           {session.messages.length === 0 && (
             <div className="empty" data-ui="empty-state">
               <div className="hero-tile"><AppLogo size={58} /></div>
@@ -434,8 +999,8 @@ export function MainPanel() {
               </div>
             </div>
           )}
-          {session.messages.map((m) => (
-            <MessageView key={m.id} sessionId={session.id} msg={m} isLast={m.id === lastAsstId} running={isRunningThis} />
+          {session.messages.map((m, i) => (
+            <MessageView key={m.id} sessionId={session.id} msg={m} isLast={m.id === lastAsstId} running={isRunningThis} continuation={i > 0 && session.messages[i - 1].role === 'assistant' && m.role === 'assistant'} />
           ))}
           {sessionAsks.map((a) => <AskCard key={a.id} ask={a} />)}
         </div>
@@ -448,3 +1013,4 @@ export function MainPanel() {
 
 export { VARIANT_LABELS };
 export const __appConfirm = appConfirm;
+

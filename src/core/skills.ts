@@ -1,7 +1,59 @@
 // FangCode · 技能引擎：注入 / 工具包装 / 后置审查
 import type { SkillDef } from './types';
+import danceSkillRaw from '../../assets/skills/dance/SKILL.md?raw';
+import soundSkillRaw from '../../assets/skills/sound/SKILL.md?raw';
+import liveSkillRaw from '../../assets/skills/live/SKILL.md?raw';
+
+const stripSkillFrontmatter = (md: string) => md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+
+const DANCE_INJECT = `${stripSkillFrontmatter(danceSkillRaw)}
+
+【FangCode 内置运行说明 · 必须遵守】
+1. 这是已内置的 vibe-motion/dance 技能：脚本、参考文档和 41.70 秒默认 BGM 随应用离线打包，不依赖当前工作目录。
+2. 需要看细节时调用 skill_resource：{"skill":"dance","path":"references/direction.md"}；可用 path：SKILL.md、references/direction.md、references/effects.md、references/iphone.md、scripts/default_bgm.py、scripts/cues.py、scripts/seams.py、assets/fearless-funk-slowed.mp3（音频是二进制，不要用 skill_resource 读）。
+3. 要运行脚本前，先调用 skill_extract：{"skill":"dance"}，它会把全部文件释放到当前项目的 .fangcode/skills/dance/。若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞上方点「选择项目」，不要直接开跑。
+4. 释放后所有命令都在项目根目录执行：Windows 用 python，macOS/Linux 用 python3；脚本路径写 .fangcode/skills/dance/scripts/cues.py 等；设置 PROJECT 为项目根目录；默认 BGM 路径用 \`python .fangcode/skills/dance/scripts/default_bgm.py "<项目绝对路径>"\` 获取（离线自带 assets/fearless-funk-slowed.mp3，41.70 秒，SHA-256 0509fd78827724a0595fd99431038d023d9b72588f35fc571b78fce87e0e33b3）。
+5. 成片默认 3:4 竖屏 1080×1440、60 fps、H.264 MP4 + AAC 立体声 faststart；完成后用 seams.py 生成 contact sheet 并自检转场。`;
+
+const SOUND_INJECT = `${stripSkillFrontmatter(soundSkillRaw)}
+
+【FangCode 内置运行说明 · 必须遵守】
+1. 这是已内置的 vibe-motion/sound 技能。先调用 skill_resource 读取脚本或说明：{"skill":"sound","path":"scripts/sfx.py"}、scripts/clash_freesound.py、references/local-setup.md。
+2. 要执行搜索/下载前，先调用 skill_extract：{"skill":"sound"}，文件释放到当前项目 .fangcode/skills/sound/；若尚未选择项目，先提示用户点「选择项目」。
+3. 释放后在项目根目录运行：python .fangcode/skills/sound/scripts/sfx.py freesound "<English query>"（macOS/Linux 用 python3）；脚本需要 Python 3 与可访问 Freesound 的网络，Freesound API Key 按脚本提示配置。`;
+
+const LIVE_INJECT = `${stripSkillFrontmatter(liveSkillRaw)}
+
+【FangCode 内置运行说明 · 必须遵守】
+1. 这是已改造的内置 vibe-motion/live 技能：生图不再依赖 Antigravity CLI（agy）或固定的 Nano Banana 3，而是接入 FangCode「模型」面板 →「生图模型 · 透明底」里配置的任意生图 API。
+2. 遇到生图/图片动效任务时，由你自己（大模型）写并润色每层的生图 prompt，然后调用 image_generate 工具：{"prompt":"...","name":"girl","ratio":"3:4","transparent":true,"strict_transparent":true,"references":["<项目>/shot/source.png"],"output_path":"shot/layers/raw/girl.png"}。transparent 默认 true；返回的 alpha.hasAlpha 为 false 时按失败处理（重试或提醒用户换支持透明底的生图模型）。
+3. 需要看细节用 skill_resource：{"skill":"live","path":"references/layer-planning.md"}（还可读 motion-recipes.md、custom-passes.md、image-api.md、SKILL.md、scripts/*.py）。
+4. 要运行脚本前先 skill_extract：{"skill":"live"}，文件释放到当前项目 .fangcode/skills/live/；若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞上方点「选择项目」，不要直接开跑（image_generate 没有项目也无法把图层写盘）。
+5. 标准流程：prepare.py → 写 shot/plan.json → gen_layers.py shot --dry-run --json 取任务清单 → 逐层用 image_generate 写入 shot/layers/raw/<name>.png → align.py → 编辑 scene.json → render.py。也可以让 Python 直连：设置 IMAGE_API_PROTOCOL / IMAGE_API_BASE_URL / IMAGE_API_KEY / IMAGE_API_MODEL 后运行 gen_layers.py shot。
+6. 默认输出 shot/out/live.mp4（约 2 秒、30fps、H.264），只有明确要求循环时才 loop；不要调用未随包提供的 make_live.py / Apple Live Photo。`;
 
 export const SKILLS: SkillDef[] = [
+  {
+    id: 'live', name: 'Live · 图片动效（透明底生图 API）', category: 'motion',
+    desc: '内置改造版 vibe-motion/live：把一张静态图拆成背景板、透明底主体与深度图，用代码渲染 2.5D 运镜/局部动效 MP4。生图由 LLM 自写 prompt 调 image_generate（任意透明底 API），不再依赖 agy / Nano Banana 3；自带 prepare/gen_layers/align/render/check_image 脚本与 4 份参考。',
+    positions: ['inject'], tokenCost: 2600, conflicts: [], defaultOn: false, builtin: true,
+    triggers: ['live', '图片动效', '图片动起来', '照片动起来', '让图动', '让图片', '让照片', '动效图', '透明底', '生图', '生成图片', '画一张', '画个', '2.5d', '视差运镜'],
+    inject: LIVE_INJECT,
+  },
+  {
+    id: 'dance', name: 'Dance · 让代码跟着音乐跳舞', category: 'motion',
+    desc: '内置 vibe-motion/dance：先分析 BGM 的重拍、切分、停顿与段落，再用代码编排 2D 动画、3D 场景、粒子、iPhone 建模与第一人称运镜，渲染带声音的 MP4；自带 3 份参考、3 个 Python 脚本与 41.70 秒默认 BGM，可离线释放到项目。',
+    positions: ['inject'], tokenCost: 2800, conflicts: [], defaultOn: false, builtin: true,
+    triggers: ['dance', 'vibe motion', 'vibe-motion', '让代码跟着', '跟着音乐', '卡点', '音乐动画', '音乐短片', '节奏短片'],
+    inject: DANCE_INJECT,
+  },
+  {
+    id: 'sound', name: 'Sound · 视频音效检索', category: 'motion',
+    desc: '内置 vibe-motion/sound：从 Freesound 按下载量、评分、描述与许可筛选音效并下载 MP3 试听，支持 CC0/BY 过滤与 ffmpeg 时长检查；自带 sfx.py、clash_freesound.py 与排障说明。',
+    positions: ['inject'], tokenCost: 520, conflicts: [], defaultOn: false, builtin: true,
+    triggers: ['音效', 'sound effect', 'sfx', 'freesound', '配个音效', '加个音效'],
+    inject: SOUND_INJECT,
+  },
   {
     id: 'surgical-edit', name: '精准编辑', category: 'code',
     desc: '禁用整文件重写，强制输出最小 unified diff；改前必须命中唯一锚点（行号 + 上下文双校验），锚点不唯一则先搜索定位再动手。',

@@ -1,0 +1,27 @@
+{
+  "format": "fangcode.engine/1",
+  "id": "color-palette",
+  "name": "配色引擎",
+  "version": "1.0.0",
+  "category": "color",
+  "desc": "生成协调的色板与语义令牌，检查文字对比度，处理深浅色主题和渐变搭配。",
+  "keywords": ["配色", "色板", "调色", "颜色搭配", "主题色", "换色", "对比度", "深色模式", "暗色", "渐变", "palette", "color", "theme"],
+  "triggers": ["帮我配一套颜色", "把主题换成暖色", "检查一下对比度", "做一个暗色主题", "主色从蓝改成紫"],
+  "when": "新增或调整主题色、设计令牌、图表配色、深浅色模式时。",
+  "avoid": "品牌已有强制色值时不要擅自替换主色，只补衍生色与中性色。",
+  "prompt": "做法要求：\n1. 先定 1 个主色、1 个强调色、3–4 个中性色；用 60-30-10 分配面积，主色只用在关键操作与选中态。\n2. 衍生色阶（50/100/…/900）统一用 OKLCH 或 HSL 调亮度与饱和度，避免手工拼 hex 导致明度断层。\n3. 正文对比度至少 4.5:1，大字与图标至少 3:1；半透明与浅灰文字必须实测。\n4. 深色模式不是把颜色反过来：背景降明度、主色稍微提亮降饱和、阴影换为更深背景叠加，边框用低透明白。\n5. 所有颜色走 CSS 变量且用语义命名（surface / ink / signal / line），不要散落硬编码。\n6. 渐变不超过三种色停，保持同色系或邻近色；给渐变文字准备纯色回退。",
+  "examples": [
+    {
+      "title": "语义令牌与深浅色",
+      "file": "tokens.css",
+      "lang": "css",
+      "code": ":root {\n  --signal: #4a98f0;\n  --signal-hover: color-mix(in srgb, var(--signal) 86%, #000);\n  --signal-soft: color-mix(in srgb, var(--signal) 12%, #fff);\n  --ink: #161b22;\n  --ink-2: #3b4652;\n  --muted: #7c8794;\n  --surface: #ffffff;\n  --surface-2: #f3f5f8;\n  --line: #e3e8ef;\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n    --signal: #6fb0ff;\n    --signal-soft: color-mix(in srgb, var(--signal) 20%, #0d1117);\n    --ink: #eef3f9;\n    --ink-2: #c3cbd6;\n    --muted: #8b96a3;\n    --surface: #0f141b;\n    --surface-2: #161d27;\n    --line: #263140;\n  }\n}"
+    },
+    {
+      "title": "对比度检查工具",
+      "file": "contrast.ts",
+      "lang": "ts",
+      "code": "function luminance(hex: string): number {\n  const n = hex.replace('#', '');\n  const rgb = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255)\n    .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));\n  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];\n}\nexport function contrast(a: string, b: string): number {\n  const [x, y] = [luminance(a), luminance(b)].sort((m, n) => n - m);\n  return (x + 0.05) / (y + 0.05);\n}\nexport const passAA = (a: string, b: string, large = false) => contrast(a, b) >= (large ? 3 : 4.5);"
+    }
+  ]
+}

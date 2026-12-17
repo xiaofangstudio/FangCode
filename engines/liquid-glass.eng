@@ -1,0 +1,27 @@
+{
+  "format": "fangcode.engine/1",
+  "id": "liquid-glass",
+  "name": "Liquid Glass 液态玻璃",
+  "version": "1.0.0",
+  "category": "style",
+  "desc": "iOS 26 / visionOS 风格液态玻璃材质：半透明折射、背景模糊、边缘高光、内发光与细噪点，适用于卡片、导航栏、按钮和浮层。",
+  "keywords": ["液态玻璃", "liquid glass", "玻璃", "glass", "毛玻璃", "玻璃拟态", "glassmorphism", "折射", "visionos", "ios 26", "透明材质"],
+  "triggers": ["做一个玻璃卡片", "毛玻璃效果", "液态玻璃按钮", "半透明导航栏", "玻璃质感弹窗"],
+  "when": "需要通透、有折射感和高光的浮层、卡片、导航、按钮材质时。",
+  "avoid": "长文阅读区、密集表格、大面积持续滚动的低性能设备。",
+  "prompt": "做法要求：\n1. 材质分四层叠加：半透明底色（白色 10%–60% 随明暗调整）、backdrop-filter: blur(20px) saturate(180%)、内阴影高光（左上 1px 亮线 + 右下暗边）、外层柔和投影。\n2. 用 1px 渐变描边模拟折射边缘：background 用 linear-gradient + padding-box/border-box 双背景，左上更亮、右下更透，不要用纯色 border。\n3. 可加极淡噪点（SVG feTurbulence 或重复 radial-gradient）降低塑料感，透明度控制在 3%–6%。\n4. 按钮/可交互元素加悬停：亮度抬升、高光位移或轻微上浮（1px），过渡 160–220ms。\n5. 必须提供 @supports not (backdrop-filter: blur(1px)) 的实色半透明回退；尊重 prefers-reduced-motion。\n6. 文字放在玻璃上时保证对比度，浅色背景用深字，深色背景用白字；不要给正文大面积套玻璃。\n7. 性能：单页玻璃元素不超过 6–8 个，避免在 backdrop-filter 元素上再叠 filter 动画。",
+  "examples": [
+    {
+      "title": "液态玻璃卡片（含高光边与回退）",
+      "file": "glass-card.html",
+      "lang": "html",
+      "code": "<div class=\"stage\">\n  <article class=\"glass-card\">\n    <span class=\"glass-sheen\" aria-hidden=\"true\"></span>\n    <h3>Liquid Glass</h3>\n    <p>通透、折射边缘与柔和高光。</p>\n  </article>\n</div>\n<style>\n.stage {\n  min-height: 260px; display: grid; place-items: center; border-radius: 20px;\n  background:\n    radial-gradient(120% 90% at 15% 10%, #8fc4ff 0%, transparent 55%),\n    radial-gradient(90% 80% at 85% 90%, #c7a8ff 0%, transparent 55%),\n    linear-gradient(135deg, #1d2a44, #0e1524);\n}\n.glass-card {\n  position: relative; width: 280px; padding: 22px 24px; border-radius: 24px;\n  color: #fff; overflow: hidden;\n  background: linear-gradient(135deg, rgba(255,255,255,.30), rgba(255,255,255,.10));\n  backdrop-filter: blur(22px) saturate(180%);\n  -webkit-backdrop-filter: blur(22px) saturate(180%);\n  box-shadow:\n    inset 0 1px 0 rgba(255,255,255,.75),\n    inset 0 -1px 0 rgba(255,255,255,.18),\n    inset 0 0 22px rgba(255,255,255,.10),\n    0 18px 40px rgba(8, 16, 32, .35);\n  border: 1px solid transparent;\n  background-clip: padding-box;\n}\n.glass-card::before {\n  content: \"\"; position: absolute; inset: 0; border-radius: inherit; padding: 1px;\n  background: linear-gradient(140deg, rgba(255,255,255,.9), rgba(255,255,255,.12) 40%, rgba(255,255,255,.05) 60%, rgba(255,255,255,.45));\n  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);\n  -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none;\n}\n.glass-sheen {\n  position: absolute; inset: -40% -20% auto; height: 70%; pointer-events: none;\n  background: radial-gradient(60% 100% at 30% 0%, rgba(255,255,255,.55), transparent 70%);\n  transform: rotate(-8deg);\n}\n.glass-card h3 { margin: 0 0 6px; font-size: 18px; letter-spacing: -.01em; }\n.glass-card p { margin: 0; font-size: 13px; opacity: .82; }\n@supports not (backdrop-filter: blur(1px)) {\n  .glass-card { background: rgba(30, 44, 70, .82); }\n}\n</style>"
+    },
+    {
+      "title": "液态玻璃按钮（悬停高光）",
+      "file": "glass-button.css",
+      "lang": "css",
+      "code": ".glass-btn {\n  --glass-tint: rgba(255,255,255,.18);\n  position: relative; display: inline-flex; align-items: center; gap: 8px;\n  height: 40px; padding: 0 20px; border-radius: 999px;\n  color: #fff; font-size: 14px; font-weight: 600; cursor: pointer;\n  background: linear-gradient(180deg, rgba(255,255,255,.34), var(--glass-tint));\n  backdrop-filter: blur(18px) saturate(170%);\n  -webkit-backdrop-filter: blur(18px) saturate(170%);\n  box-shadow: inset 0 1px 0 rgba(255,255,255,.8), inset 0 -2px 6px rgba(255,255,255,.12), 0 8px 20px rgba(10,20,40,.28);\n  transition: transform 180ms ease, box-shadow 180ms ease, background 180ms ease;\n}\n.glass-btn:hover {\n  transform: translateY(-1px);\n  background: linear-gradient(180deg, rgba(255,255,255,.46), rgba(255,255,255,.24));\n  box-shadow: inset 0 1px 0 rgba(255,255,255,.95), inset 0 -2px 8px rgba(255,255,255,.18), 0 12px 26px rgba(10,20,40,.34);\n}\n.glass-btn:active { transform: translateY(0) scale(.985); }\n@media (prefers-reduced-motion: reduce) { .glass-btn { transition: none; } }"
+    }
+  ]
+}

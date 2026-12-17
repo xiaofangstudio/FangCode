@@ -53,6 +53,7 @@ interface WorkspaceState {
   setActive: (id: string | null) => void;
   addCanvas: (it: Omit<CanvasItem, 'id' | 'ts' | 'x' | 'y'> & { x?: number; y?: number }) => string;
   moveCanvas: (id: string, x: number, y: number) => void;
+  updateCanvas: (id: string, patch: Partial<Pick<CanvasItem, 'title' | 'content'>>) => void;
   removeCanvas: (id: string) => void;
   clearCanvas: () => void;
   setCanvasView: (v: { zoom?: number; panX?: number; panY?: number }) => void;
@@ -113,6 +114,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     return item.id;
   },
   moveCanvas: (id, x, y) => set((s) => ({ canvasItems: s.canvasItems.map((it) => it.id === id ? { ...it, x, y } : it) })),
+  updateCanvas: (id, patch) => set((s) => ({ canvasItems: s.canvasItems.map((it) => it.id === id ? { ...it, ...patch } : it) })),
   removeCanvas: (id) => set((s) => ({ canvasItems: s.canvasItems.filter((it) => it.id !== id) })),
   clearCanvas: () => set({ canvasItems: [] }),
   setCanvasView: (v) => set((s) => ({

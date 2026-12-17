@@ -253,6 +253,148 @@ fn reveal_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'FangCode · 选择工作区文件夹'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = std::process::Command::new("zenity").args(["--file-selection", "--directory"]).output().map_err(|e| e.to_string())?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if s.is_empty() { None } else { Some(s) })
+    }
+}
+
+fn scan_dir(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<serde_json::Value>, budget: &mut usize) {
+    if depth > 7 || out.len() >= 240 || *budget == 0 { return; }
+    let rd = match fs::read_dir(dir) { Ok(r) => r, Err(_) => return };
+    for ent in rd.flatten() {
+        if out.len() >= 240 || *budget == 0 { break; }
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        let lower = name.to_lowercase();
+        if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if matches!(lower.as_str(), "node_modules" | ".git" | "target" | "dist" | "build" | ".next" | "vendor" | "coverage" | "__pycache__" | ".venv" | "venv" | ".idea" | ".cache") { continue; }
+            scan_dir(root, &p, depth + 1, out, budget);
+        } else if ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let meta = match ent.metadata() { Ok(m) => m, Err(_) => continue };
+            if meta.len() > 160_000 || meta.len() as usize > *budget { continue; }
+            let bytes = match fs::read(&p) { Ok(b) => b, Err(_) => continue };
+            if bytes.iter().take(1024).any(|b| *b == 0) { continue; }
+            let content = String::from_utf8_lossy(&bytes).to_string();
+            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            *budget -= content.len();
+            out.push(serde_json::json!({ "path": rel, "content": content }));
+        }
+    }
+}
+
+#[tauri::command]
+fn scan_workspace(root: String) -> Result<serde_json::Value, String> {
+    let rp = PathBuf::from(&root);
+    if !rp.is_dir() { return Err(format!("不是文件夹：{}", root)); }
+    let mut files = Vec::new();
+    let mut budget: usize = 1_600_000;
+    scan_dir(&rp, &rp, 0, &mut files, &mut budget);
+    Ok(serde_json::json!({ "root": root, "files": files, "count": files.len(), "truncated": budget == 0 || files.len() >= 240 }))
+}
+
+#[tauri::command]
+fn write_workspace_file(root: String, path: String, content: String) -> Result<String, String> {
+    use std::path::Component;
+    let rel = std::path::Path::new(&path);
+    if rel.is_absolute() { return Err("禁止写入绝对路径".into()); }
+    for c in rel.components() {
+        if matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)) { return Err("路径越出工作区".into()); }
+    }
+    let full = PathBuf::from(&root).join(rel);
+    if let Some(parent) = full.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    fs::write(&full, content).map_err(|e| e.to_string())?;
+    Ok(full.to_string_lossy().to_string())
+}
+
+/// 写入二进制文件（生图结果等）：data_base64 为去掉 data: 前缀的纯 base64
+#[tauri::command]
+fn write_workspace_binary(root: String, path: String, data_base64: String) -> Result<String, String> {
+    use std::path::Component;
+    let rel = std::path::Path::new(&path);
+    if rel.is_absolute() { return Err("禁止写入绝对路径".into()); }
+    for c in rel.components() {
+        if matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)) { return Err("路径越出工作区".into()); }
+    }
+    if data_base64.len() > 96 * 1024 * 1024 { return Err("图片过大（超过 72MB）".into()); }
+    let bytes = fangcode_core::b64_decode(&data_base64).map_err(|e| format!("图片数据解码失败：{}", e))?;
+    let full = PathBuf::from(&root).join(rel);
+    if let Some(parent) = full.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    fs::write(&full, bytes).map_err(|e| e.to_string())?;
+    Ok(full.to_string_lossy().to_string())
+}
+
+const SHELL_ALLOW: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "git", "cargo", "rustc", "python", "python3", "pip", "pip3",
+    "tsc", "vite", "dir", "ls", "type", "cat", "echo", "pwd", "where", "whoami", "ver", "tasklist", "ipconfig",
+];
+
+#[tauri::command]
+fn run_shell(cmd: String, cwd: Option<String>) -> Result<serde_json::Value, String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() { return Err("命令为空".into()); }
+    let first = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
+    let base = first.trim_end_matches(".exe").trim_end_matches(".cmd").trim_end_matches(".bat");
+    if !SHELL_ALLOW.contains(&base) {
+        return Err(format!("命令不在白名单：{}。允许：{}", first, SHELL_ALLOW.join("、")));
+    }
+    let workdir = cwd.filter(|d| !d.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut command;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", trimmed]);
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        command = std::process::Command::new("sh");
+        command.args(["-c", trimmed]);
+    }
+    command.current_dir(&workdir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed().as_secs() >= 20 {
+                    let _ = child.kill();
+                    return Err("命令超时（20s），已终止".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let clip = |b: &[u8]| -> String {
+        let s = String::from_utf8_lossy(b).to_string();
+        if s.chars().count() > 6000 { s.chars().take(6000).collect::<String>() + "\n…（输出已截断）" } else { s }
+    };
+    Ok(serde_json::json!({
+        "code": out.status.code().unwrap_or(-1),
+        "stdout": clip(&out.stdout),
+        "stderr": clip(&out.stderr),
+        "cwd": workdir.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
 fn pick_file() -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -270,6 +412,104 @@ fn pick_file() -> Result<Option<String>, String> {
     }
 }
 
+fn engines_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() { return dir.join("engines"); }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("engines")
+}
+
+fn safe_engine_id(id: &str) -> Result<String, String> {
+    let clean: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if clean.is_empty() { return Err("引擎 id 非法".into()); }
+    Ok(clean)
+}
+
+#[tauri::command]
+fn save_engine_file(id: String, json: String) -> Result<String, String> {
+    let sid = safe_engine_id(&id)?;
+    let dir = engines_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.eng", sid));
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_engine_files() -> Result<Vec<String>, String> {
+    let dir = engines_dir();
+    if !dir.exists() { return Ok(vec![]); }
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("eng")) != Some(true) { continue; }
+        if let Ok(text) = std::fs::read_to_string(&p) { out.push(text); }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn delete_engine_file(id: String) -> Result<(), String> {
+    let sid = safe_engine_id(&id)?;
+    let path = engines_dir().join(format!("{}.eng", sid));
+    if path.exists() { std::fs::remove_file(path).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+const BUILTIN_SKILL_FILES: &[(&str, &[(&str, &[u8])])] = &[
+    ("dance", &[
+        ("SKILL.md", include_bytes!("../../assets/skills/dance/SKILL.md")),
+        ("references/direction.md", include_bytes!("../../assets/skills/dance/references/direction.md")),
+        ("references/effects.md", include_bytes!("../../assets/skills/dance/references/effects.md")),
+        ("references/iphone.md", include_bytes!("../../assets/skills/dance/references/iphone.md")),
+        ("scripts/default_bgm.py", include_bytes!("../../assets/skills/dance/scripts/default_bgm.py")),
+        ("scripts/cues.py", include_bytes!("../../assets/skills/dance/scripts/cues.py")),
+        ("scripts/seams.py", include_bytes!("../../assets/skills/dance/scripts/seams.py")),
+        ("assets/fearless-funk-slowed.mp3", include_bytes!("../../assets/skills/dance/assets/fearless-funk-slowed.mp3")),
+    ]),
+    ("sound", &[
+        ("SKILL.md", include_bytes!("../../assets/skills/sound/SKILL.md")),
+        ("scripts/sfx.py", include_bytes!("../../assets/skills/sound/scripts/sfx.py")),
+        ("scripts/clash_freesound.py", include_bytes!("../../assets/skills/sound/scripts/clash_freesound.py")),
+        ("references/local-setup.md", include_bytes!("../../assets/skills/sound/references/local-setup.md")),
+    ]),
+    ("live", &[
+        ("SKILL.md", include_bytes!("../../assets/skills/live/SKILL.md")),
+        ("README.md", include_bytes!("../../assets/skills/live/README.md")),
+        ("references/layer-planning.md", include_bytes!("../../assets/skills/live/references/layer-planning.md")),
+        ("references/motion-recipes.md", include_bytes!("../../assets/skills/live/references/motion-recipes.md")),
+        ("references/custom-passes.md", include_bytes!("../../assets/skills/live/references/custom-passes.md")),
+        ("references/image-api.md", include_bytes!("../../assets/skills/live/references/image-api.md")),
+        ("scripts/nb3.py", include_bytes!("../../assets/skills/live/scripts/nb3.py")),
+        ("scripts/prepare.py", include_bytes!("../../assets/skills/live/scripts/prepare.py")),
+        ("scripts/gen_layers.py", include_bytes!("../../assets/skills/live/scripts/gen_layers.py")),
+        ("scripts/align.py", include_bytes!("../../assets/skills/live/scripts/align.py")),
+        ("scripts/motion.py", include_bytes!("../../assets/skills/live/scripts/motion.py")),
+        ("scripts/render.py", include_bytes!("../../assets/skills/live/scripts/render.py")),
+        ("scripts/check_image.py", include_bytes!("../../assets/skills/live/scripts/check_image.py")),
+        ("setup.sh", include_bytes!("../../assets/skills/live/setup.sh")),
+    ]),
+];
+
+/// 把内置技能（dance / sound / live）的脚本、参考文档与默认 BGM 释放到 <项目>/.fangcode/skills/<skill>/
+#[tauri::command]
+fn extract_builtin_skill(skill: String, root: String) -> Result<serde_json::Value, String> {
+    let files = BUILTIN_SKILL_FILES.iter().find(|(id, _)| *id == skill).map(|(_, f)| *f)
+        .ok_or_else(|| format!("未知内置技能：{}（可用：dance、sound、live）", skill))?;
+    let base = PathBuf::from(&root);
+    if !base.is_dir() { return Err(format!("项目文件夹不存在：{}", root)); }
+    let dest = base.join(".fangcode").join("skills").join(&skill);
+    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for (rel, bytes) in files {
+        let full = dest.join(rel);
+        if let Some(parent) = full.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        fs::write(&full, bytes).map_err(|e| e.to_string())?;
+    }
+    let names: Vec<&str> = files.iter().map(|(rel, _)| *rel).collect();
+    Ok(serde_json::json!({ "dir": dest.to_string_lossy(), "count": names.len(), "files": names }))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = fangcode_core::cli_set_key(&args) {
@@ -285,7 +525,10 @@ fn main() {
             audit_append, audit_list, usage_record, heatmap_query,
             snapshot_upsert, snapshot_list, snapshot_read, snapshot_delete,
             state_sync, db_stats, list_provider_keys,
-            read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file
+            read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file,
+            save_engine_file, list_engine_files, delete_engine_file,
+            pick_folder, scan_workspace, write_workspace_file, write_workspace_binary, run_shell,
+            extract_builtin_skill
         ])
         .run(tauri::generate_context!())
         .expect("error while running FangCode");

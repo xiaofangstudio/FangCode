@@ -1,0 +1,21 @@
+{
+  "format": "fangcode.engine/1",
+  "id": "typography",
+  "name": "排版引擎",
+  "version": "1.0.0",
+  "category": "type",
+  "desc": "中英混排、字号层级、行高与字重的系统化排版方案，覆盖正文、标题、代码与表格。",
+  "keywords": ["排版", "字体", "字号", "行高", "字重", "中英混排", "标题层级", "文字样式", "type", "typography", "font"],
+  "triggers": ["排版太挤了", "标题字号怎么定", "中英文混排难看", "正文行高调一下", "字体搭配"],
+  "when": "设计页面、文档、阅读界面或调整现有文字样式时。",
+  "avoid": "只需要改单个字号时不要整套重排。",
+  "prompt": "做法要求：\n1. 字号用固定阶梯（12/13/14/16/20/24/32/40），正文 14–16px，行高 1.5–1.75；标题行高 1.2–1.35，越大越紧。\n2. 中英文混排：西文与数字优先用系统 UI 字体或 Inter，中文回退 PingFang SC / Microsoft YaHei；代码用 ui-monospace 栈；font-family 写全回退链。\n3. 字重最多三档（400 正文、500 强调、600/700 标题），不要靠加粗堆层级。\n4. 段落宽度控制在 60–75 个字符，段间距小于行距；列表缩进一致。\n5. 中英文之间可按需加细间距或自然空格；标点挤压不要硬编码不换行。\n6. 用 clamp() 做标题响应式，正文最小 14px；不要禁用用户缩放。",
+  "examples": [
+    {
+      "title": "中文优先排版基础",
+      "file": "typography.css",
+      "lang": "css",
+      "code": "body {\n  font-family: \"Inter\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;\n  font-size: 15px; line-height: 1.7; color: #2b333b;\n  text-rendering: optimizeLegibility;\n}\nh1 { font-size: clamp(26px, 4vw, 36px); line-height: 1.25; font-weight: 650; letter-spacing: -.02em; }\nh2 { font-size: 22px; line-height: 1.35; font-weight: 600; margin: 28px 0 10px; }\nh3 { font-size: 17px; line-height: 1.45; font-weight: 600; margin: 22px 0 8px; }\np  { margin: 0 0 12px; max-width: 72ch; }\ncode, pre, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }\nsmall { font-size: 12px; color: #7c8794; }"
+    }
+  ]
+}

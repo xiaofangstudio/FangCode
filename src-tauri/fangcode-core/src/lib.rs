@@ -26,7 +26,7 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let mut acc: u32 = 0;
     let mut bits = 0;
     let mut out = Vec::with_capacity(s.len() * 3 / 4);

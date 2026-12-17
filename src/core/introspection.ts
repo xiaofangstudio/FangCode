@@ -55,7 +55,7 @@ export function snapshotTokens(): Record<string, string> {
 }
 
 /** 改动热力图：文件 × 行区间（来自审计日志中的真实编辑记录） */
-export interface ChangeHeat { file: string; buckets: { from: number; to: number; count: number }[]; total: number }
+export interface ChangeHeat { file: string; path: string; buckets: { from: number; to: number; count: number }[]; total: number }
 
 export function computeChangeHeat(bucketSize = 20): ChangeHeat[] {
   const audit = useApp.getState().audit.filter((a) => a.file && a.lineStart !== undefined);
@@ -78,8 +78,8 @@ export function computeChangeHeat(bucketSize = 20): ChangeHeat[] {
       buckets.push({ from: b * bucketSize + 1, to: (b + 1) * bucketSize, count: m.get(b) ?? 0 });
     }
     const total = Array.from(m.values()).reduce((a, b) => a + b, 0);
-    return { file: file.replace(/^.*\//, ''), buckets, total };
-  }).filter((h) => h.total > 0 || h.buckets.length > 0);
+    return { file: file.replace(/^.*\//, ''), path: file, buckets, total };
+  }).filter((h) => h.total > 0).sort((a, b) => b.total - a.total);
 }
 
 /** 用量热力图：日期 × 模型/场景 */
@@ -117,16 +117,16 @@ export function computeUsageHeat(days = 14): { days: UsageDay[]; keys: string[];
   };
 }
 
-/** 频次归一化 → 灰度青阶（冷区 g-800，热区沿 signal 加深，不用红黄绿） */
+/** 频次归一化 → 主题色阶（零值走当前主题底色，热区沿 --signal 加深，自动适配深浅色） */
 export function heatColor(count: number, max: number): string {
-  if (!count) return '#e6eaef';
+  if (!count) return 'var(--flat-2)';
   const t = Math.min(1, count / Math.max(1, max));
-  const steps = ['#d7e2e5', '#bcd2d8', '#8fb8c1', '#5f97a3', '#3f7d8c', '#2f6573', '#234f5a'];
-  return steps[Math.min(steps.length - 1, Math.floor(t * steps.length))];
+  const pct = Math.round((0.2 + 0.8 * t) * 100);
+  return `color-mix(in srgb, var(--signal) ${pct}%, var(--flat-2))`;
 }
 
 /** 供应商默认头像兜底：本地内联几何 SVG，非人物 */
-export function geometricAvatarDataUri(color = '#3f7d8c'): string {
+export function geometricAvatarDataUri(color = '#4a98f0'): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><circle cx="48" cy="48" r="46" fill="#e6eaef" stroke="#c2c8d0" stroke-width="1.5"/><circle cx="48" cy="40" r="13" fill="none" stroke="#5b6670" stroke-width="2"/><path d="M26 72 Q48 54 70 72" fill="none" stroke="#5b6670" stroke-width="2" stroke-linecap="round"/><circle cx="48" cy="40" r="4" fill="${color}"/></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }

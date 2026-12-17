@@ -1,0 +1,21 @@
+{
+  "format": "fangcode.engine/1",
+  "id": "motion",
+  "name": "动效引擎",
+  "version": "1.0.0",
+  "category": "motion",
+  "desc": "界面动效与过渡的时长、缓动、错峰和降级规范，覆盖入场、悬停、弹层、骨架与列表。",
+  "keywords": ["动效", "动画", "过渡", "缓动", "弹簧", "入场", "微交互", "animation", "transition", "easing", "motion"],
+  "triggers": ["加一点动效", "让弹窗出现更自然", "列表要有错峰入场", "按钮悬停反馈", "太生硬了加点过渡"],
+  "when": "页面切换、弹层展开、列表入场、按钮反馈时。",
+  "avoid": "长文阅读、表单输入等高频操作不要加夸张动画；不要阻塞交互。",
+  "prompt": "做法要求：\n1. UI 微交互 140–220ms，弹层/抽屉 220–320ms，页面转场 300–450ms；入场稍慢、退场更快（约 70%）。\n2. 缓动：入场用 cubic-bezier(.22,1,.36,1)，退场 cubic-bezier(.4,0,1,1)，常规 hover 用 ease-out；避免 linear 用于界面过渡。\n3. 只动 transform 与 opacity，避免动 width/height/top 触发重排。\n4. 列表错峰：每项延迟 30–50ms，总时长不超过 400ms。\n5. 弹层从触发点方向出现（scale .96→1 + translateY 6px→0），不要从屏幕外飞入。\n6. 必须写 @media (prefers-reduced-motion: reduce) 关闭或极简动画。\n7. 弹簧感用 cubic-bezier(.34,1.56,.64,1) 小幅度使用，位移不超过 8px。",
+  "examples": [
+    {
+      "title": "通用动效变量与弹层",
+      "file": "motion.css",
+      "lang": "css",
+      "code": ":root {\n  --ease-out-expo: cubic-bezier(.22, 1, .36, 1);\n  --ease-in: cubic-bezier(.4, 0, 1, 1);\n  --ease-spring: cubic-bezier(.34, 1.56, .64, 1);\n  --dur-fast: 160ms; --dur-base: 240ms; --dur-slow: 360ms;\n}\n.popover-enter {\n  animation: popIn var(--dur-base) var(--ease-out-expo) both;\n  transform-origin: top center;\n}\n@keyframes popIn {\n  from { opacity: 0; transform: translateY(6px) scale(.96); }\n  to   { opacity: 1; transform: none; }\n}\n.list-item {\n  animation: listIn var(--dur-base) var(--ease-out-expo) both;\n  animation-delay: calc(var(--i, 0) * 40ms);\n}\n@keyframes listIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }\n@media (prefers-reduced-motion: reduce) {\n  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }\n}"
+    }
+  ]
+}

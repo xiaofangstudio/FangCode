@@ -1,10 +1,10 @@
 // FangCode · 全局状态与持久化
 import { create } from 'zustand';
 import type {
-  AgentMember, AskRecord, Attachment, AuditEntry, LayoutState, Message, ProviderConfig,
+  AgentMember, AskRecord, Attachment, AuditEntry, ImageModelConfig, LayoutState, Message, ProviderConfig,
   QueueTask, SelfModSnapshot, Session, Settings, TokenSet, ToolRecord,
 } from './types';
-import { PROVIDER_PRESETS } from './catalog';
+import { PROVIDER_PRESETS, CATALOG_SNAPSHOT_DATE } from './catalog';
 import { nativeMirrorSave } from './native';
 
 export const DEFAULT_TOKENS: TokenSet = {
@@ -28,9 +28,13 @@ export const DEFAULT_SETTINGS: Settings = {
   thinkingTier: 'standard', thinkingTokenLimit: 2000, thinkingTimeLimitSec: 60, autoTier: true,
   thinkingVariant: 'codex', motionLevel: 'full',
   subAgentMaxAlive: 3, subAgentMaxTotal: 12, subAgentDepth: 1, subAgentBudgetPct: 25,
-  multiRunN: 2, clusterMax: 8, clusterActivePerTurn: 3,
+  multiRunN: 2, clusterMax: 500, clusterActivePerTurn: 12, clusterCrossVendor: 'ask',
+  engineEnabled: true,
+  themeMode: 'light',
+  accessPermission: 'ask',
+  fastMode: false,
   multimodalPolicy: 'auto',
-  personaEnabled: false, personaStrength: 'medium', personaVendor: 'custom', personaImport: null,
+  personaEnabled: true, personaStrength: 'medium', personaVendor: 'custom', personaImport: null,
   cheapMode: false, heatmapGranularity: 'day', voiceLocalOnly: true,
   maxAttachCount: 20, maxAttachGB: 2, textMaxMB: 32, logVerbose: false,
 };
@@ -47,7 +51,14 @@ export interface SubAgentView {
   id: string; name: string; role: string; status: 'running' | 'done' | 'failed'; tokens: number; startedAt: number; result?: string; parentId?: string;
 }
 
+export interface OpenCodeModel { id: string; name: string; context: number; free: boolean; tools: boolean; reasoning: boolean }
+
 export interface AppState {
+  opencodeModels: OpenCodeModel[];
+  opencodeAt: number;
+  opencodeState: 'idle' | 'loading' | 'ok' | 'error';
+  opencodeError?: string;
+  setOpenCode: (p: { models?: OpenCodeModel[]; at?: number; state?: AppState['opencodeState']; error?: string }) => void;
   booted: boolean;
   splashDone: boolean;
   layout: LayoutState;
@@ -59,12 +70,15 @@ export interface AppState {
   providers: ProviderConfig[];
   activeProviderId: string;
   activeModel: string;
+  imageModels: ImageModelConfig[];
+  activeImageModelId: string;
   freeModels: { id: string; name: string; context: number; limitNote: string }[];
   freeState: FreeState;
   catalogSnapshotAt: string;
   sessions: Session[];
   activeSessionId: string;
   project: string;
+  workspaceRoot: string;
   vaultFiles: Record<string, string>;
   skillGlobal: Record<string, 'on' | 'off'>;
   skillProject: Record<string, Record<string, 'on' | 'off'>>;
@@ -79,14 +93,14 @@ export interface AppState {
   subAgents: SubAgentView[];
   attachments: Attachment[];
   runningSessionId: string | null;
-  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'heatmap' | 'settings' | 'glossary' | 'assets';
+  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets';
   rightTab: 'introspect' | 'selfmod' | 'audit' | 'artifacts';
   artifacts: ArtifactItem[];
   toasts: ToastItem[];
   commandOpen: boolean;
   balance: BalanceState;
   selfModPending: SelfModSnapshot | null;
-  confirmDialog: { title: string; body: string; onOk: () => void } | null;
+  confirmDialog: { title: string; body: string; onOk: () => void; onCancel?: () => void } | null;
   rolePreview: { open: boolean } | null;
 
   setPanel: (p: AppState['activePanel']) => void;
@@ -99,6 +113,7 @@ export interface AppState {
   pushAudit: (e: Omit<AuditEntry, 'id' | 'ts'> & { ts?: number }) => void;
   newSession: (title?: string) => string;
   selectSession: (id: string) => void;
+  togglePinSession: (id: string) => void;
   renameSession: (id: string, title: string) => void;
   deleteSession: (id: string) => void;
   updateSession: (id: string, patch: Partial<Session>) => void;
@@ -107,6 +122,10 @@ export interface AppState {
   toggleSkill: (id: string, layer: 'global' | 'project' | 'session', on?: boolean) => void;
   setProvider: (id: string, patch: Partial<ProviderConfig>) => void;
   setActiveModel: (providerId: string, model: string) => void;
+  addImageModel: (m: ImageModelConfig) => void;
+  setImageModel: (id: string, patch: Partial<ImageModelConfig>) => void;
+  removeImageModel: (id: string) => void;
+  setActiveImageModel: (id: string) => void;
   setVaultFile: (path: string, content: string) => void;
   deleteVaultFile: (path: string) => void;
   setBalance: (b: BalanceState) => void;
@@ -127,7 +146,7 @@ const STORAGE_KEY = 'fangcode:v2';
 const uid = (p = '') => `${p}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
 const SEED_VAULT: Record<string, string> = {
-  'README.md': `# demo-app\n\n一个小样例工作区，供 FangCode 的文件工具与精准编辑演示使用。\n\n- src/styles/theme.css  主题令牌\n- src/components/AccentButton.tsx 主按钮组件\n- src/utils/format.ts 格式化工具\n- tests/format.test.ts 测试\n`,
+  'README.md': `# demo-app\n\n一个小样例工作区，供 FangCode 的文件工具与精准编辑演示使用。\n\n## 文件\n\n- src/styles/theme.css  主题令牌\n- src/components/AccentButton.tsx 主按钮组件\n- src/utils/format.ts 格式化工具\n- tests/format.test.ts 测试\n\n## 快速开始\n\n\`\`\`bash\nnpm install\nnpm run dev\n\`\`\`\n\n运行测试：\n\n\`\`\`ts\nimport { formatBytes } from './src/utils/format';\nconsole.log(formatBytes(2048)); // 2.0 KB\n\`\`\`\n`,
   'src/styles/theme.css': `:root {\n  /* 主操作色：浅蓝 */\n  --accent: #4a98f0;\n  --accent-hover: #3b86dd;\n  --surface: #eef1f4;\n  --radius: 10px;\n}\n\n.accent-btn {\n  background: var(--accent);\n  color: #f3f5f7;\n  border-radius: var(--radius);\n  padding: 8px 16px;\n}\n\n.accent-btn:hover {\n  background: var(--accent-hover);\n}\n`,
   'src/components/AccentButton.tsx': `export function AccentButton({ label, onClick }: { label: string; onClick: () => void }) {\n  return (\n    <button className="accent-btn" onClick={onClick}>\n      {label}\n    </button>\n  );\n}\n`,
   'src/utils/format.ts': `export function formatBytes(bytes: number): string {\n  if (bytes < 1024) return bytes + ' B';\n  const kb = bytes / 1024;\n  if (kb < 1024) return kb.toFixed(1) + ' KB';\n  return (kb / 1024).toFixed(2) + ' MB';\n}\n\nexport function formatTokens(n: number): string {\n  return n.toLocaleString('zh-CN');\n}\n`,
@@ -143,6 +162,16 @@ function defaultProviders(): ProviderConfig[] {
   ];
 }
 
+/** 默认生图模型：只放一条可编辑预设，其余厂商通过「添加」预设快速接入 */
+export function defaultImageModels(): ImageModelConfig[] {
+  return [
+    {
+      id: 'img-openai', name: 'OpenAI GPT Image', protocol: 'openai-images',
+      baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-image-1', extraJson: '', enabled: true,
+    },
+  ];
+}
+
 function loadPersisted(): Partial<AppState> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -153,10 +182,31 @@ function loadPersisted(): Partial<AppState> {
 }
 
 const saved = loadPersisted();
+// 旧内置模型已下线：把历史默认模型迁移到当前代际，避免继续指向退役 ID
+const MODEL_MIGRATE: Record<string, string> = {
+  'deepseek-chat': 'deepseek-flash',
+  'deepseek-reasoner': 'deepseek-v4-pro',
+  'gpt-4o': 'gpt-6.2-sol',
+  'gpt-4o-mini': 'gpt-6.2-sol',
+  'claude-sonnet-4-20250514': 'claude-sonnet-5-5',
+  'moonshot-v1-128k': 'kimi-k3.1-pro',
+  'glm-4-plus': 'glm-5.4',
+  'glm-4-flash': 'glm-5.3-flash',
+  'doubao-1-5-pro-32k': 'doubao-seed-2.1-pro',
+};
 const initialSessionId = saved.activeSessionId && saved.sessions?.some((s: Session) => s.id === saved.activeSessionId)
   ? saved.activeSessionId : (saved.sessions?.[0]?.id ?? nowId());
 
 export const useApp = create<AppState>((set, get) => ({
+  opencodeModels: [],
+  opencodeAt: 0,
+  opencodeState: 'idle',
+  setOpenCode: (p) => set((s) => ({
+    opencodeModels: p.models ?? s.opencodeModels,
+    opencodeAt: p.at ?? s.opencodeAt,
+    opencodeState: p.state ?? s.opencodeState,
+    opencodeError: p.error !== undefined ? p.error : (p.state === 'ok' ? undefined : s.opencodeError),
+  })),
   booted: false,
   splashDone: false,
   layout: { ...DEFAULT_LAYOUT, ...(saved.layout ?? {}) },
@@ -164,16 +214,25 @@ export const useApp = create<AppState>((set, get) => ({
   iconOverrides: saved.iconOverrides ?? {},
   promptOverrides: saved.promptOverrides ?? {},
   appearanceName: saved.appearanceName ?? '默认 · 扁平',
-  settings: { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) },
+  settings: {
+    ...DEFAULT_SETTINGS, ...(saved.settings ?? {}),
+    // 旧版集群上限（≤16）一次性升到 500；保留用户主动设过的更大值
+    clusterMax: saved.settings?.clusterMax && saved.settings.clusterMax > 16 ? Math.min(500, saved.settings.clusterMax) : 500,
+    clusterCrossVendor: saved.settings?.clusterCrossVendor === 'allow-all' ? 'allow-all' : 'ask',
+    accessPermission: (['readonly', 'ask', 'full'] as string[]).includes(saved.settings?.accessPermission as string) ? (saved.settings!.accessPermission as 'readonly' | 'ask' | 'full') : 'ask',
+  },
   providers: saved.providers?.length ? saved.providers : defaultProviders(),
   activeProviderId: saved.activeProviderId ?? 'mock',
-  activeModel: saved.activeModel ?? 'mock-fang',
+  activeModel: MODEL_MIGRATE[saved.activeModel ?? ''] ?? saved.activeModel ?? 'mock-fang',
+  imageModels: saved.imageModels?.length ? saved.imageModels : defaultImageModels(),
+  activeImageModelId: saved.activeImageModelId ?? (saved.imageModels?.[0]?.id ?? 'img-openai'),
   freeModels: saved.freeModels ?? [],
   freeState: { state: 'idle' },
-  catalogSnapshotAt: saved.catalogSnapshotAt ?? '2026-12-10',
+  catalogSnapshotAt: saved.catalogSnapshotAt && saved.catalogSnapshotAt >= CATALOG_SNAPSHOT_DATE ? saved.catalogSnapshotAt : CATALOG_SNAPSHOT_DATE,
   sessions: saved.sessions?.length ? saved.sessions : [{ id: initialSessionId, title: '新会话', project: '默认项目', createdAt: Date.now(), updatedAt: Date.now(), messages: [] }],
   activeSessionId: initialSessionId,
   project: saved.project ?? '默认项目',
+  workspaceRoot: saved.workspaceRoot ?? '',
   vaultFiles: saved.vaultFiles ?? SEED_VAULT,
   skillGlobal: saved.skillGlobal ?? {},
   skillProject: saved.skillProject ?? {},
@@ -224,12 +283,25 @@ export const useApp = create<AppState>((set, get) => ({
     }));
     return id;
   },
-  selectSession: (id) => set({ activeSessionId: id, activePanel: 'sessions' }),
+  selectSession: (id) => set((s) => {
+    const next = s.sessions.find((x) => x.id === id);
+    if (!next) return { activeSessionId: id, activePanel: 'sessions' };
+    const projectChanged = next.project !== s.project;
+    return { activeSessionId: id, activePanel: 'sessions', project: next.project, workspaceRoot: projectChanged ? '' : s.workspaceRoot };
+  }),
+  togglePinSession: (id) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, pinned: !x.pinned } : x) })),
   renameSession: (id, title) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, title } : x) })),
   deleteSession: (id) => set((s) => {
     const rest = s.sessions.filter((x) => x.id !== id);
     const sessions = rest.length ? rest : [{ id: nowId(), title: '新会话', project: s.project, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }];
-    return { sessions, activeSessionId: s.activeSessionId === id ? sessions[0].id : s.activeSessionId };
+    let activeSessionId = s.activeSessionId;
+    let project = s.project;
+    let workspaceRoot = s.workspaceRoot;
+    if (s.activeSessionId === id) {
+      activeSessionId = sessions[0].id;
+      if (sessions[0].project !== project) { project = sessions[0].project; workspaceRoot = ''; }
+    }
+    return { sessions, activeSessionId, project, workspaceRoot };
   }),
   updateSession: (id, patch) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, ...patch, updatedAt: Date.now() } : x) })),
   updateMessage: (sid, mid, patch) => set((s) => ({
@@ -247,7 +319,23 @@ export const useApp = create<AppState>((set, get) => ({
   }),
   setProvider: (id, patch) => set((s) => ({ providers: s.providers.map((p) => p.id === id ? { ...p, ...patch } : p) })),
   setActiveModel: (providerId, model) => set({ activeProviderId: providerId, activeModel: model }),
-  setVaultFile: (path, content) => set((s) => ({ vaultFiles: { ...s.vaultFiles, [path]: content } })),
+  addImageModel: (m) => set((s) => ({ imageModels: [...s.imageModels, m], activeImageModelId: s.activeImageModelId || m.id })),
+  setImageModel: (id, patch) => set((s) => ({ imageModels: s.imageModels.map((m) => m.id === id ? { ...m, ...patch } : m) })),
+  removeImageModel: (id) => set((s) => {
+    const imageModels = s.imageModels.filter((m) => m.id !== id);
+    const activeImageModelId = s.activeImageModelId === id ? (imageModels[0]?.id ?? '') : s.activeImageModelId;
+    return { imageModels, activeImageModelId };
+  }),
+  setActiveImageModel: (id) => set({ activeImageModelId: id }),
+  setVaultFile: (path, content) => {
+    set((s) => ({ vaultFiles: { ...s.vaultFiles, [path]: content } }));
+    // 已打开本地文件夹为工作区时，同步写回真实磁盘
+    const root = get().workspaceRoot;
+    if (root) {
+      void import('./localfs').then((m) => m.writeWorkspaceFile(root, path, content))
+        .catch((e: any) => get().toast(`写回本地文件失败：${String(e?.message ?? e).slice(0, 80)}`, 'error'));
+    }
+  },
   deleteVaultFile: (path) => set((s) => { const v = { ...s.vaultFiles }; delete v[path]; return { vaultFiles: v }; }),
   setBalance: (b) => set({ balance: b }),
   setCommandOpen: (o) => set({ commandOpen: o }),
@@ -272,8 +360,9 @@ useApp.subscribe((s) => {
       const data = {
         layout: s.layout, tokens: s.tokens, iconOverrides: s.iconOverrides, promptOverrides: s.promptOverrides, appearanceName: s.appearanceName,
         settings: s.settings, providers: s.providers, activeProviderId: s.activeProviderId, activeModel: s.activeModel,
+        imageModels: s.imageModels, activeImageModelId: s.activeImageModelId,
         freeModels: s.freeModels, catalogSnapshotAt: s.catalogSnapshotAt,
-        sessions: s.sessions, activeSessionId: s.activeSessionId, project: s.project, vaultFiles: s.vaultFiles,
+        sessions: s.sessions, activeSessionId: s.activeSessionId, project: s.project, workspaceRoot: s.workspaceRoot, vaultFiles: s.vaultFiles,
         skillGlobal: s.skillGlobal, skillProject: s.skillProject, skillSession: s.skillSession,
         queue: s.queue, audit: s.audit.slice(-800), snapshots: s.snapshots, toolRecords: s.toolRecords.slice(-300),
         asks: s.asks.slice(-100), agents: s.agents, artifacts: s.artifacts,

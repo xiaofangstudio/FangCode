@@ -1,7 +1,31 @@
 // FangCode · 轻量 Markdown 渲染（标题 / 列表 / 行内代码 / 代码块 / 加粗 / 引用 / 图片 / 链接）
-import React from 'react';
+import React, { useState } from 'react';
 import { useLocalImage } from './FileChip';
 import { useWorkspace } from '../core/workspace';
+
+async function copyText(t: string): Promise<boolean> {
+  try { await navigator.clipboard.writeText(t); return true; }
+  catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      const ok = document.execCommand('copy'); ta.remove(); return ok;
+    } catch { return false; }
+  }
+}
+
+function CodeBlock({ lang, code, streaming }: { lang?: string; code: string; streaming?: boolean }) {
+  const [done, setDone] = useState(false);
+  return (
+    <div className="code-wrap" data-ui="code-block">
+      <pre data-lang={lang}><code>{code}</code></pre>
+      {!streaming && (
+        <button className="code-copy" type="button" onClick={async () => { const ok = await copyText(code); if (ok) { setDone(true); window.setTimeout(() => setDone(false), 1200); } }}>{done ? '已复制' : '复制'}</button>
+      )}
+    </div>
+  );
+}
 
 function openHref(href: string): void {
   const h = href.trim();
@@ -32,7 +56,7 @@ function inline(text: string, streaming: boolean, keyBase: string): React.ReactN
   const re = /!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(`[^`]+`|\*\*[^*]+\*\*)/g;
   let last = 0, m: RegExpExecArray | null, i = 0;
   const pushPlain = (s: string) => {
-    if (!streaming) { nodes.push(s); return; }
+    if (!streaming || text.length > 800) { nodes.push(s); return; }
     const chars = Array.from(s);
     nodes.push(<React.Fragment key={`${keyBase}-p${i++}`}>{chars.map((c, idx) => <span key={idx} className="char" style={{ animationDelay: `${Math.min(200, idx) * 8}ms` }}>{c}</span>)}</React.Fragment>);
   };
@@ -70,7 +94,7 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
     const line = lines[i];
     if (line.trim().startsWith('```')) {
       if (!inCode) { flushList(); inCode = true; code = []; codeLang = line.trim().slice(3); }
-      else { inCode = false; out.push(<pre key={`k${k++}`} data-lang={codeLang}><code>{code.join('\n')}</code></pre>); }
+      else { inCode = false; out.push(<CodeBlock key={`k${k++}`} lang={codeLang} code={code.join('\n')} streaming={streaming} />); }
       continue;
     }
     if (inCode) { code.push(line); continue; }
@@ -85,10 +109,41 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
     const ol = line.match(/^\s*\d+[.、]\s+(.*)$/);
     if (ol) { if (!listOrdered) flushList(); listOrdered = true; list.push(ol[1]); continue; }
     if (line.startsWith('>')) { flushList(); out.push(<blockquote key={`k${k++}`}>{inline(line.replace(/^>\s?/, ''), streaming, `q${k}`)}</blockquote>); continue; }
+    // GFM 表格：表头 + |---| 分隔行 + 数据行
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+      flushList();
+      const splitRow = (row: string): string[] => {
+        let t = row.trim();
+        if (t.startsWith('|')) t = t.slice(1);
+        if (t.endsWith('|')) t = t.slice(0, -1);
+        return t.split('|').map((c) => c.trim());
+      };
+      const head = splitRow(line);
+      const aligns = splitRow(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'));
+      const rows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes('|')) { rows.push(splitRow(lines[j])); j++; }
+      out.push(
+        <div className="md-table-wrap" key={`k${k++}`}>
+          <table>
+            <thead><tr>{head.map((c, ci) => <th key={ci} style={{ textAlign: aligns[ci] ?? 'left' }}>{inline(c, streaming, `th${k}-${ci}`)}</th>)}</tr></thead>
+            {rows.length > 0 && (
+              <tbody>
+                {rows.map((r, ri) => (
+                  <tr key={ri}>{head.map((_, ci) => <td key={ci} style={{ textAlign: aligns[ci] ?? 'left' }}>{inline(r[ci] ?? '', streaming, `td${k}-${ri}-${ci}`)}</td>)}</tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>,
+      );
+      i = j - 1;
+      continue;
+    }
     flushList();
     out.push(<p key={`k${k++}`}>{inline(line, streaming, `p${k}`)}</p>);
   }
-  if (inCode) out.push(<pre key={`k${k++}`}><code>{code.join('\n')}</code></pre>);
+  if (inCode) out.push(<CodeBlock key={`k${k++}`} code={code.join('\n')} streaming={streaming} />);
   flushList();
   return <div className="bubble">{out}</div>;
 }

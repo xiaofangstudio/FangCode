@@ -28,6 +28,7 @@ export interface ChatReq {
   temperature: number;
   topP: number;
   signal: AbortSignal;
+  fast?: boolean;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -51,21 +52,43 @@ function toOpenAIMessages(messages: ChatMsg[]) {
   });
 }
 
+function cleanKey(raw: string): string {
+  return String(raw ?? '').trim().replace(/^Bearer\s+/i, '').trim();
+}
+
+function pickErrorMessage(text: string): string {
+  try {
+    const j = JSON.parse(text);
+    return String(j?.error?.message ?? j?.error?.type ?? j?.message ?? '').trim();
+  } catch { return ''; }
+}
+
 async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
-  const base = req.provider.baseUrl.replace(/\/$/, '');
+  const base = req.provider.baseUrl.trim().replace(/\/$/, '');
   const url = `${base}/chat/completions`;
+  const key = cleanKey(req.provider.apiKey);
   const body: Record<string, unknown> = {
     model: req.model, messages: toOpenAIMessages(req.messages), stream: true, temperature: req.temperature, top_p: req.topP,
     stream_options: { include_usage: true },
   };
   if (req.tools.length) body.tools = req.tools;
-  const res = await fetch(url, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${req.provider.apiKey}` }, body: JSON.stringify(body) });
+  // 高速模式：OpenAI 官方接口走 priority 服务层（更快，按更高档计费）；第三方兼容接口不发送未支持字段
+  if (req.fast && /(^|\.)api\.openai\.com/i.test(base)) body.service_tier = 'priority';
+  const res = await fetch(url, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
   if (!res.ok || !res.body) {
     const t = await res.text().catch(() => '');
+    const detail = pickErrorMessage(t);
+    const isOpenCode = /opencode\.ai/i.test(base) || /oc_/i.test(key);
     if (res.status === 402 || /insufficient\s*balance|insufficient_quota/i.test(t)) throw new Error(`余额不足：${req.provider.name} 账户已欠费，充值后重试。`);
-    if (res.status === 401) throw new Error(`密钥无效或被拒绝（401）：检查 ${req.provider.name} 的 API Key。`);
-    if (res.status === 429) throw new Error(`请求过于频繁或额度用尽（429）：稍后重试。`);
-    throw new Error(`${req.provider.name} 返回 ${res.status}：${t.slice(0, 200) || '无响应体'}`);
+    if (res.status === 401) throw new Error(`密钥无效或被拒绝（401）：检查 ${req.provider.name} 的 API Key 是否完整、是否多粘贴了空格。`);
+    if (res.status === 429) {
+      if (isOpenCode || /FreeUsageLimitError|Free usage limit/i.test(t)) {
+        throw new Error('OpenCode 免费模型额度已用尽（429 FreeUsageLimitError）：你的 API Key 已保存且有效，但 OpenCode 免费通道额度/权限已受限。请订阅 OpenCode Go、改用付费模型，或切换到其他供应商。');
+      }
+      throw new Error(`请求过于频繁或额度用尽（429）：${detail || '稍后重试。'}`);
+    }
+    if (res.status === 403 && isOpenCode) throw new Error(`OpenCode 拒绝访问（403）：Key 权限不足或账号受限${detail ? `：${detail}` : ''}`);
+    throw new Error(`${req.provider.name} 返回 ${res.status}：${detail || t.slice(0, 200) || '无响应体'}`);
   }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -132,7 +155,7 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   };
   const res = await fetch(url, {
     method: 'POST', signal: req.signal,
-    headers: { 'Content-Type': 'application/json', 'x-api-key': req.provider.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+    headers: { 'Content-Type': 'application/json', 'x-api-key': cleanKey(req.provider.apiKey), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
     body: JSON.stringify(body),
   });
   if (!res.ok || !res.body) { const t = await res.text().catch(() => ''); throw new Error(`Anthropic 返回 ${res.status}：${t.slice(0, 300)}`); }
@@ -209,6 +232,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   const isHeat = /热力图|用量|统计|审计/.test(t);
   const isReview = /审查|review|检查代码|看看代码/i.test(t);
   const isTest = /测试|test/i.test(t) && !/写.*测试/.test(t);
+  const isImage = /生图|透明底|生成.{0,6}图|画一[张个幅]|画个|图片.{0,4}动|照片.{0,4}动|\blive\b/i.test(t) && !/审查|测试|自改|热力图/.test(t) && !isColorEdit;
   const deep = /深思|深度|想久一点|仔细想/.test(t);
 
   // ---- 思考内容 ----
@@ -216,11 +240,11 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   const longThink = think('让我想得更仔细一点。这个需求里有几个可能的解释：一、用户可能只是想改表面颜色；二、可能想要整体配色方案；三、可能只是随口抱怨。先看看当前工作区里有什么，再决定要不要问。如果是改一处颜色，走定位流程：先读令牌文件确认是不是写死的色值，再判断改动会不会影响其他组件。改动范围必须控制在一行以内，符合精准编辑技能。');
 
   const pushReasoning = async function* (txt: string) {
-    const chunk = 3;
+    const chunk = req.fast ? 6 : 3;
     for (let i = 0; i < txt.length; i += chunk) {
       if (aborted(req.signal)) return;
       yield { type: 'reasoning', delta: txt.slice(i, i + chunk) } as StreamEvent;
-      await sleep(22);
+      await sleep(req.fast ? 11 : 22);
     }
   };
 
@@ -229,6 +253,19 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
       yield* pushReasoning(deep ? longThink : think('用户想改主按钮颜色。先列一下工作区文件，确认样式放在哪个文件里，再定位到具体令牌。'));
       if (aborted(req.signal)) return;
       yield { type: 'tool_call', id: 'call_list_1', name: 'fs_list', args: '{"path":""}' };
+      yield { type: 'done' }; return;
+    }
+    if (isImage) {
+      yield* pushReasoning(think('这是生图/图片动效任务。LLM 自己写透明底 prompt，调用已配置的生图模型（不写死任何厂商）：主体、构图、光线、材质写清楚，明确 isolated on a transparent background，再检查返回的 alpha 通道。'));
+      if (aborted(req.signal)) return;
+      const ratioMatch = t.match(/(1:1|2:3|3:2|3:4|4:3|9:16|16:9)/);
+      yield {
+        type: 'tool_call', id: 'call_img_1', name: 'image_generate',
+        args: JSON.stringify({
+          prompt: 'A charming sticker of a bright cyan-blue rounded-square mascot with two capsule-shaped line eyes, clean bold silhouette, soft cel shading, gentle rim light, centered composition, isolated on a transparent background with crisp opaque fill inside the shapes, no background, no shadow on the canvas, no text',
+          name: 'mascot', ratio: ratioMatch?.[1] ?? '1:1', transparent: true, strict_transparent: true,
+        }),
+      };
       yield { type: 'done' }; return;
     }
     if (selfReq) {
@@ -298,7 +335,20 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     const txt = okApplied
       ? '已经把主按钮的主操作色从 `#4a98f0` 改成新色，只动了 `src/styles/theme.css` 的 1 行（`--accent` 令牌），组件与布局都没碰。实时界面里的 signal 色已联动生效，审计日志里也记了一条精准编辑记录。'
       : `改动被拦下了：${(applied?.content ?? '').slice(0, 200)}。按提示先读取再重试即可。`;
-    for await (const e of streamText(txt, req.signal)) yield e;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
+    yield { type: 'done' }; return;
+  }
+  if (isImage) {
+    let ok = false, err = '', model = '', alpha = '';
+    try {
+      const j = JSON.parse(lastTool?.content ?? '{}');
+      ok = j.ok === true; err = String(j.error ?? ''); model = String(j.model ?? j.modelName ?? '');
+      alpha = j.alpha?.hasAlpha ? '真实 RGBA 透明底' : '无透明通道';
+    } catch { err = '生图结果解析失败'; }
+    const txt = ok
+      ? `图片已经生成并放进对话产物（工具卡里有棋盘格缩略图，点开可在右侧查看器查看）。模型 \`${model}\`，透明通道检测：${alpha}。\n\n这次 prompt 是我按任务自己写的：主体是亮青蓝圆角方形小方吉祥物，胶囊线条眼、干净轮廓、居中构图，并明确要求 \`isolated on a transparent background\`。要接别的透明底 API，去左侧「模型」→「生图模型 · 透明底」改预设/填 Key 即可。`
+      : `生图没成功：${err || '未知错误'}\n\n到左侧「模型」面板 →「生图模型 · 透明底」添加/选择一个支持透明底 PNG 的 API，填好 Base URL、模型名和 API Key 后重试。`;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
     yield { type: 'done' }; return;
   }
   if (selfReq) {
@@ -310,7 +360,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
       : status === 'rejected'
         ? '当前自改权限是「只读感应」，这次修改被拒绝了。要让我能改自己，请在 设置 → 自改权限 里切到「提案修改」。'
         : `我已生成「${selfReq.title}」的改动提案和 diff 快照，在右侧「自改」面板里等你确认。确认后才会真正生效，应用后也能一键回滚。`;
-    for await (const e of streamText(txt, req.signal)) yield e;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
     yield { type: 'done' }; return;
   }
   if (isHeat) {
@@ -322,7 +372,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
       summary = list.length ? `改动热点：${list.join('，')}。高频改动区（≥5 次）说明理解不足，建议人工介入。` : '暂时还没有文件改动记录。';
     } catch { /* ignore */ }
     const txt = `热力图的数据全部来自本地审计日志。${summary}右侧「热力图」面板分别展示改动热力图（文件 × 行区间）与用量热力图（日期 × 模型），配色沿灰度青阶加深，不使用红黄绿。`;
-    for await (const e of streamText(txt, req.signal)) yield e;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
     yield { type: 'done' }; return;
   }
   if (isReview) {
@@ -331,7 +381,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
       yield { type: 'done' }; return;
     }
     const txt = '审查结论：三个文件没有发现正确性或性能问题。\n\n- `src/utils/format.ts:2` 的 `formatBytes` 对负数没有处理（会返回类似 `-1.0 KB`），属边界问题，建议加一行 `if (bytes < 0) bytes = 0`。\n- `src/styles/theme.css:2` 的 `--accent` 与按钮文字对比度约 4.1:1，接近 AA 的 4.5:1 门槛，建议略加深。\n- `src/components/AccentButton.tsx` 无问题，按钮缺少 `type="button"` 属于建议级。';
-    for await (const e of streamText(txt, req.signal)) yield e;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
     yield { type: 'done' }; return;
   }
   if (isTest) {
@@ -339,7 +389,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     let passed = 0, total = 0;
     try { const j = JSON.parse(res); passed = j.passed ?? 0; total = j.total ?? 0; } catch { /* ignore */ }
     const txt = `测试跑完了：**${passed} / ${total} 通过**，全部通过。测试文件 \`tests/format.test.ts\`，耗时 0.3s。`;
-    for await (const e of streamText(txt, req.signal)) yield e;
+    for await (const e of streamText(txt, req.signal, req.fast)) yield e;
     yield { type: 'done' }; return;
   }
   // 默认收尾
@@ -350,16 +400,16 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     skillOn = Object.entries({ ...sk.global, ...sk.project, ...sk.session }).filter(([, v]) => v === 'on').map(([k]) => k).slice(0, 6);
   } catch { /* ignore */ }
   const txt = `我是 FangCode，当前模型 \`${modelName}\`${skillOn.length ? `，已启用：${skillOn.join('、')}` : ''}。\n\n可以试试：\n\n- 「把右栏收起」「主色换暖一点」\n- 「把主按钮颜色改一下」\n- 「看热力图」「审查代码」「跑测试」\n- 「帮我选一个风格」\n\n当前为本地模拟模式。`;
-  for await (const e of streamText(txt, req.signal)) yield e;
+  for await (const e of streamText(txt, req.signal, req.fast)) yield e;
   yield { type: 'done' };
 }
 
-async function* streamText(text: string, signal: AbortSignal): AsyncGenerator<StreamEvent> {
-  const chunk = 2;
+async function* streamText(text: string, signal: AbortSignal, fast = false): AsyncGenerator<StreamEvent> {
+  const chunk = fast ? 4 : 2;
   for (let i = 0; i < text.length; i += chunk) {
     if (aborted(signal)) return;
     yield { type: 'text', delta: text.slice(i, i + chunk) };
-    await sleep(12);
+    await sleep(fast ? 6 : 12);
   }
   void fakeText;
 }

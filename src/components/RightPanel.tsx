@@ -13,7 +13,7 @@ function IntrospectTab() {
   const settings = useApp((s) => s.settings);
   const auditCount = useApp((s) => s.audit.length);
   const tools = ['self.model', 'self.balance', 'self.tools', 'self.settings', 'self.ui_tree', 'self.tokens', 'self.icons', 'self.plugins', 'self.skills', 'self.agents', 'self.heatmap'];
-  const labels: Record<string, string> = { 'self.model': '模型', 'self.balance': '余额', 'self.tools': '工具', 'self.settings': '设置', 'self.ui_tree': '界面树', 'self.tokens': '令牌', 'self.icons': '图标', 'self.plugins': '插件', 'self.skills': '技能', 'self.agents': '子 Agent', 'self.heatmap': '热力图' };
+  const labels: Record<string, string> = { 'self.model': '模型', 'self.balance': '余额', 'self.tools': '工具', 'self.settings': '设置', 'self.ui_tree': '界面树', 'self.tokens': '令牌', 'self.icons': '图标', 'self.plugins': '插件', 'self.skills': '技能', 'self.agents': '集群', 'self.heatmap': '热力图' };
   const run = async (name: string) => {
     setBusy(name);
     const def = TOOL_MAP[name];
@@ -62,6 +62,10 @@ function SelfModTab() {
   const [open, setOpen] = useState<string | null>(null);
   const [rejected, setRejected] = useState<Set<string>>(new Set());
   const pending = snapshots.filter((s) => !s.applied && !s.rolledBack && !rejected.has(s.id));
+  const runPreset = (req: Parameters<typeof proposeSelfMod>[0]) => {
+    const r = proposeSelfMod(req, '用户');
+    useApp.getState().toast(r.message, r.ok ? (r.status === 'applied' ? 'ok' : 'info') : 'warn');
+  };
 
   return (
     <div className="col" style={{ gap: 8 }} data-ui="selfmod-tab">
@@ -75,10 +79,10 @@ function SelfModTab() {
         <div className="faint" style={{ fontSize: 11, marginTop: 5 }}>每次修改生成 diff 快照，可逐条回滚；内核级改动需二次确认。</div>
       </div>
       <div className="row wrap" style={{ gap: 4 }}>
-        <button className="btn small" onClick={() => { const l = useApp.getState().layout; proposeSelfMod({ kind: 'layout', title: l.rightVisible ? '收起右栏' : '展开右栏', payload: { rightVisible: !l.rightVisible } }, '用户'); }}>{useApp.getState().layout.rightVisible ? '收起右栏' : '展开右栏'}</button>
-        <button className="btn small" onClick={() => { const l = useApp.getState().layout; proposeSelfMod({ kind: 'layout', title: l.leftVisible ? '收起左栏' : '展开左栏', payload: { leftVisible: !l.leftVisible } }, '用户'); }}>{useApp.getState().layout.leftVisible ? '收起左栏' : '展开左栏'}</button>
-        <button className="btn small" onClick={() => proposeSelfMod({ kind: 'tokens', title: '主色加深一档', payload: { signal: '#2f6573' } }, '用户')}>主色加深</button>
-        <button className="btn small" onClick={() => proposeSelfMod({ kind: 'tokens', title: '主色改暖', payload: { signal: '#9a6b3f' } }, '用户')}>主色改暖</button>
+        <button className="btn small" onClick={() => { const l = useApp.getState().layout; runPreset({ kind: 'layout', title: l.rightVisible ? '收起右栏' : '展开右栏', payload: { rightVisible: !l.rightVisible } }); }}>{useApp.getState().layout.rightVisible ? '收起右栏' : '展开右栏'}</button>
+        <button className="btn small" onClick={() => { const l = useApp.getState().layout; runPreset({ kind: 'layout', title: l.leftVisible ? '收起左栏' : '展开左栏', payload: { leftVisible: !l.leftVisible } }); }}>{useApp.getState().layout.leftVisible ? '收起左栏' : '展开左栏'}</button>
+        <button className="btn small" onClick={() => runPreset({ kind: 'tokens', title: '主色加深一档', payload: { signal: '#2f6573' } })}>主色加深</button>
+        <button className="btn small" onClick={() => runPreset({ kind: 'tokens', title: '主色改暖', payload: { signal: '#9a6b3f' } })}>主色改暖</button>
       </div>
 
       {snapshots.length === 0 && <div className="empty"><Icon name="palette" size={26} /><div>还没有自改提案</div></div>}

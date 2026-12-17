@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ThinkingState } from '../core/types';
 import { useApp } from '../core/store';
+import { detectVendor } from '../core/catalog';
 import { Icon } from './Icon';
 
 /** CC 式星芒帧序列（镜像回环，120ms/帧，一轮 10 帧 = 1.2s） */
@@ -50,6 +51,18 @@ export function ShimmerWord({ word }: { word: string }) {
   );
 }
 
+/** Codex 式逐字呼吸流光：光带按字延迟在底色与前景色之间柔和过渡，无硬白块 */
+export function CodexShimmer() {
+  const chars = useMemo(() => Array.from('正在思考'), []);
+  return (
+    <span className="cx-shimmer" aria-label="正在思考">
+      {chars.map((c, i) => (
+        <span key={i} className="cx-shim-char" style={{ ['--i' as any]: i }}>{c}</span>
+      ))}
+    </span>
+  );
+}
+
 export function ThinkingGlyph({ variant, active, frame }: { variant: string; active: boolean; frame: number }) {
   if (variant === 'dots') {
     return <span className="think-glyph"><span className="dots-think"><i /><i /><i /></span></span>;
@@ -73,7 +86,7 @@ export function ThinkingGlyph({ variant, active, frame }: { variant: string; act
 }
 
 /** 一行思考：Codex 风格（单行扫光文字 + 折叠）或旧版字形动画 */
-export function ThinkingLive({ thinking, variant, gateSec }: { thinking: ThinkingState; variant: string; gateSec: number }) {
+export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }: { thinking: ThinkingState; variant: string; gateSec: number; vendor?: string }) {
   const [now, setNow] = useState(Date.now());
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -82,9 +95,12 @@ export function ThinkingLive({ thinking, variant, gateSec }: { thinking: Thinkin
   }, []);
   const frame = Math.floor((now - thinking.startedAt) / STAR_INTERVAL);
   const verbIdx = Math.floor((now - thinking.startedAt) / 1600) % THINK_VERBS.length;
-  const persona = useApp((s) => s.settings.personaEnabled);
-  const vendor = useApp((s) => s.settings.personaVendor);
-  const pool = persona && VENDOR_VERBS[vendor] ? VENDOR_VERBS[vendor] : THINK_VERBS;
+  const activeModel = useApp((s) => s.activeModel);
+  const activeProviderId = useApp((s) => s.activeProviderId);
+  const providers = useApp((s) => s.providers);
+  const autoVendor = detectVendor(activeModel, providers.find((p) => p.id === activeProviderId)?.name ?? '', activeProviderId);
+  const vendor = vendorProp || autoVendor;
+  const pool = VENDOR_VERBS[vendor] ?? THINK_VERBS;
   const verb = pool[verbIdx % pool.length];
   const elapsed = Math.max(0, (now - thinking.startedAt) / 1000);
   const ratio = gateSec > 0 ? elapsed / gateSec : 0;
@@ -95,7 +111,8 @@ export function ThinkingLive({ thinking, variant, gateSec }: { thinking: Thinkin
       <div className="cx-think" data-ui="thinking-line">
         <div className="cx-line">
           <button className="cx-btn" onClick={() => setOpen(!open)} aria-expanded={open}>
-            <span className="cx-shimmer">思考中</span>
+            <span className="cx-breathe" aria-hidden="true"><i /></span>
+            <CodexShimmer />
             <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
           </button>
           {elapsed >= 1 && <span className="cx-time">{Math.floor(elapsed)}s</span>}
