@@ -40,6 +40,7 @@ cd src-tauri && cargo build --release   # 编译桌面端
 - **工作台**：Studio 面板集中放画布、技能与工具；技能以 `SKILL.md` 形式落在 `assets/skills/`
 - **启动动画**：首次启动的欢迎动画与提示音，可在设置里关闭
 - **活跃热力图**：按天统计对话与工具调用
+- **移动端**：Capacitor Android 壳放在 `mobile/`，与桌面共用同一套前端，可另行打出 APK
 
 ## 快捷键
 
@@ -61,6 +62,7 @@ src/
   components/  顶栏、消息区、引擎面板、侧边页、图标、Markdown
   styles/      令牌、扁平主题、动画
 src-tauri/     Tauri 壳、本地文件夹 / 终端 / 引擎文件命令、SQLite 存储
+mobile/        Capacitor Android 工程
 ```
 
 桌面版发布后，用户/AI 新增的引擎会写到 exe 同级的 `engines/<id>.eng`。
