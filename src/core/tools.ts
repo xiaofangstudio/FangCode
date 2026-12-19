@@ -10,6 +10,9 @@ import { allEngines, enabledEngines, matchEngines, createEngineFromTool, useEngi
 import { runShellCommand, extractBuiltinSkill } from './localfs';
 import { generateImageAsset, resolveImageModel } from './imagegen';
 import { useWorkspace } from './workspace';
+import { createSchedule, fmtDue } from './scheduler';
+import { callMcpTool, mcpCatalog } from './mcp';
+import { pushArtifact as busPushArtifact, normalizeChartSpec, chartKindLabel } from './artifacts';
 
 export interface ToolCtx { sessionId: string; agentName?: string; readFiles: Map<string, Set<number>>; searchedSymbols: Set<string> }
 export interface ToolResult { ok: boolean; content: string; summary?: string }
@@ -17,7 +20,8 @@ export interface ToolParam { type: string; description: string; enum?: string[];
 export interface ToolDef {
   name: string;
   description: string;
-  category: 'fs' | 'self' | 'selfmod' | 'text' | 'media' | 'system' | 'ask' | 'browser' | 'cu' | 'skill' | 'engine';
+  category: 'fs' | 'self' | 'selfmod' | 'text' | 'media' | 'system' | 'ask' | 'browser' | 'cu' | 'skill' | 'engine' | 'connector';
+  mutating?: boolean | ((args: Record<string, any>) => boolean);
   params: { properties: Record<string, ToolParam>; required?: string[] };
   example?: string;
   run: (args: Record<string, any>, ctx: ToolCtx) => Promise<ToolResult> | ToolResult;
@@ -29,6 +33,7 @@ const BUILTIN_SKILL_TEXT: Record<string, string[]> = {
   dance: ['SKILL.md', 'references/direction.md', 'references/effects.md', 'references/iphone.md', 'scripts/default_bgm.py', 'scripts/cues.py', 'scripts/seams.py'],
   sound: ['SKILL.md', 'scripts/sfx.py', 'scripts/clash_freesound.py', 'references/local-setup.md'],
   live: ['SKILL.md', 'README.md', 'references/layer-planning.md', 'references/motion-recipes.md', 'references/custom-passes.md', 'references/image-api.md', 'scripts/nb3.py', 'scripts/prepare.py', 'scripts/gen_layers.py', 'scripts/align.py', 'scripts/motion.py', 'scripts/render.py', 'scripts/check_image.py', 'setup.sh'],
+  spotlight: ['SKILL.md', 'scripts/render_light_spotlight.py', 'assets/light_spotlight_template.html'],
 };
 const ok = (content: string, summary?: string): ToolResult => ({ ok: true, content, summary });
 const fail = (content: string): ToolResult => ({ ok: false, content });
@@ -135,10 +140,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 function pushArtifact(kind: string, title: string, content: string): string {
-  const id = uid('ar_');
-  const s = useApp.getState();
-  useApp.setState({ artifacts: [{ id, kind, title, ts: Date.now(), content, sessionId: s.activeSessionId }, ...s.artifacts].slice(0, 60) });
-  return id;
+  return busPushArtifact(kind, title, content);
 }
 
 // ---------- 工具定义 ----------
@@ -282,7 +284,7 @@ export const TOOLS: ToolDef[] = [
   },
   // ===== 自省 =====
   {
-    name: 'self.model', category: 'self', description: '读当前模型、供应商、上下文窗口、剩余额度。',
+    name: 'self_model', category: 'self', description: '读当前模型、供应商、上下文窗口、剩余额度。',
     params: { properties: {} },
     run: () => {
       const s = useApp.getState();
@@ -293,32 +295,32 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'self.balance', category: 'self', description: '读各供应商余额与配额；读不到就标不可读。',
+    name: 'self_balance', category: 'self', description: '读各供应商余额与配额；读不到就标不可读。',
     params: { properties: {} },
     run: () => { const s = useApp.getState(); return ok(J({ balance: s.balance, note: '余额来自供应商真实接口；不提供的显示不可读，不造假数字' })); },
   },
   {
-    name: 'self.tools', category: 'self', description: '列出已注册工具、参数与最近调用记录。',
+    name: 'self_tools', category: 'self', description: '列出已注册工具、参数与最近调用记录。',
     params: { properties: {} },
     run: () => { const s = useApp.getState(); return ok(J({ count: TOOLS.length, tools: TOOLS.map((t) => ({ name: t.name, category: t.category, description: t.description })), recent: s.toolRecords.slice(-10) })); },
   },
   {
-    name: 'self.settings', category: 'self', description: '读全部设置项的当前值。',
+    name: 'self_settings', category: 'self', description: '读全部设置项的当前值。',
     params: { properties: {} },
     run: () => ok(J(useApp.getState().settings)),
   },
   {
-    name: 'self.ui_tree', category: 'self', description: '读界面布局树（面板、分区、控件层级与尺寸）。',
+    name: 'self_ui_tree', category: 'self', description: '读界面布局树（面板、分区、控件层级与尺寸）。',
     params: { properties: {} },
     run: () => { const tree = buildUiTree(); return ok(J(tree ?? { error: '界面尚未挂载' })); },
   },
   {
-    name: 'self.tokens', category: 'self', description: '读设计令牌全表（浏览器计算值）。',
+    name: 'self_tokens', category: 'self', description: '读设计令牌全表（浏览器计算值）。',
     params: { properties: {} },
     run: () => ok(J(snapshotTokens())),
   },
   {
-    name: 'self.icons', category: 'self', description: '读图标资源清单与 SVG 源。',
+    name: 'self_icons', category: 'self', description: '读图标资源清单与 SVG 源。',
     params: { properties: {} },
     run: () => {
       const s = useApp.getState();
@@ -327,12 +329,12 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'self.plugins', category: 'self', description: '读插件清单与状态。',
+    name: 'self_plugins', category: 'self', description: '读插件清单与状态。',
     params: { properties: {} },
     run: () => { const s = useApp.getState(); return ok(J({ plugins: s.audit.filter((a) => a.kind === 'selfmod' && a.summary.startsWith('插件')).map((a) => a.summary), count: 0, note: '插件机制当前为本地登记模式' })); },
   },
   {
-    name: 'self.skills', category: 'self', description: '读启用技能清单、生效层级与冲突项。',
+    name: 'self_skills', category: 'self', description: '读启用技能清单、生效层级与冲突项。',
     params: { properties: {} },
     run: () => {
       const s = useApp.getState();
@@ -340,8 +342,8 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'skill_resource', category: 'skill', description: '读取内置技能的文本资源（参考文档 / 脚本源码）。dance：references/direction.md、effects.md、iphone.md、scripts/*.py；sound：scripts/sfx.py、clash_freesound.py、references/local-setup.md；live：references/layer-planning.md、motion-recipes.md、custom-passes.md、image-api.md、scripts/*.py、SKILL.md。',
-    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound 或 live', enum: ['dance', 'sound', 'live'] }, path: { type: 'string', description: '技能内相对路径，例如 references/direction.md' } }, required: ['skill', 'path'] },
+    name: 'skill_resource', category: 'skill', description: '读取内置技能的文本资源（参考文档 / 脚本源码）。dance：references/direction.md、effects.md、iphone.md、scripts/*.py；sound：scripts/sfx.py、clash_freesound.py、references/local-setup.md；live：references/layer-planning.md、motion-recipes.md、custom-passes.md、image-api.md、scripts/*.py、SKILL.md；spotlight：scripts/render_light_spotlight.py、assets/light_spotlight_template.html、SKILL.md。',
+    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound、live 或 spotlight', enum: ['dance', 'sound', 'live', 'spotlight'] }, path: { type: 'string', description: '技能内相对路径，例如 references/direction.md' } }, required: ['skill', 'path'] },
     example: '{"skill":"dance","path":"references/direction.md"}',
     run: async (a) => {
       const skill = String(a.skill ?? '').trim();
@@ -357,8 +359,8 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'skill_extract', category: 'skill', description: '把内置技能（dance/sound/live）的脚本、参考文档和默认 BGM 释放到当前项目的 .fangcode/skills/<skill>/，之后可用 shell_exec 在项目根目录运行。需要先选择项目（workspaceRoot）。',
-    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound 或 live', enum: ['dance', 'sound', 'live'] } }, required: ['skill'] },
+    name: 'skill_extract', category: 'skill', description: '把内置技能（dance/sound/live/spotlight）的脚本、参考文档和默认资源释放到当前项目的 .fangcode/skills/<skill>/，之后可用 shell_exec 在项目根目录运行。需要先选择项目（workspaceRoot）。',
+    params: { properties: { skill: { type: 'string', description: '技能 ID：dance、sound、live 或 spotlight', enum: ['dance', 'sound', 'live', 'spotlight'] } }, required: ['skill'] },
     example: '{"skill":"dance"}',
     run: async (a) => {
       const skill = String(a.skill ?? '').trim();
@@ -372,12 +374,12 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'self.agents', category: 'self', description: '读集群成员树、状态、token 消耗与名额（集群上限 500 个成员）。',
+    name: 'self_agents', category: 'self', description: '读集群成员树、状态、token 消耗与名额（集群上限 500 个成员）。',
     params: { properties: {} },
     run: () => { const s = useApp.getState(); return ok(J({ limits: { maxAlive: s.settings.subAgentMaxAlive, maxTotal: s.settings.subAgentMaxTotal, depth: s.settings.subAgentDepth, budgetPct: s.settings.subAgentBudgetPct }, running: s.subAgents.filter((a) => a.status === 'running').length, subAgents: s.subAgents, cluster: s.agents })); },
   },
   {
-    name: 'self.heatmap', category: 'self', description: '读改动热区与用量热点。',
+    name: 'self_heatmap', category: 'self', description: '读改动热区与用量热点。',
     params: { properties: {} },
     run: () => ok(J({ changeHeat: computeChangeHeat(), usage: computeUsageHeat().days.slice(-7), note: '数据来自本地审计日志与 diff 快照' })),
   },
@@ -717,6 +719,54 @@ export const TOOLS: ToolDef[] = [
       return ok(J({ ok: true, id: r.id, file: `engines/${r.id}.eng`, note: '已写入引擎库与软件目录 engines/，后续命中关键词会自动生效。' }));
     },
   },
+  // ===== 定时任务 =====
+  {
+    name: 'schedule_task', category: 'system', description: '给用户建本地定时任务（到点自动在本会话发一轮消息）。可一次、每小时、每天、工作日、每周；也能列出与取消。',
+    params: {
+      properties: {
+        action: { type: 'string', description: 'create（默认）| list | cancel | toggle', enum: ['create', 'list', 'cancel', 'toggle'] },
+        title: { type: 'string', description: '任务短名，如「检查构建」' },
+        prompt: { type: 'string', description: '到点要发给 Agent 的完整指令（写清楚要做什么、产物放哪）' },
+        in_minutes: { type: 'number', description: '多少分钟后触发（与 at 二选一）' },
+        at: { type: 'string', description: '触发时间："HH:MM"（今天该时刻，已过顺延到明天）或 ISO 时间' },
+        repeat: { type: 'string', description: '重复：none（默认一次）| hourly | daily | weekday | weekly', enum: ['none', 'hourly', 'daily', 'weekday', 'weekly'] },
+        id: { type: 'string', description: 'cancel / toggle 时的任务 id' },
+      },
+    },
+    example: '{"action":"create","title":"检查构建","prompt":"跑一次 npm run build，失败就把错误贴出来并修掉","at":"22:30","repeat":"daily"}',
+    run: (a, ctx) => {
+      const action = String(a.action ?? 'create');
+      const s = useApp.getState();
+      if (action === 'list') {
+        if (!s.schedules.length) return ok(J({ count: 0, tasks: [], hint: '还没有定时任务；用 action=create + prompt + at/in_minutes 建一个。' }));
+        return ok(J({
+          count: s.schedules.length,
+          tasks: s.schedules.map((t) => ({ id: t.id, title: t.title, prompt: t.prompt, dueAt: new Date(t.dueAt).toLocaleString('zh-CN'), due: fmtDue(t.dueAt), repeat: t.repeat, enabled: t.enabled, runs: t.runs })),
+        }));
+      }
+      if (action === 'cancel') {
+        const id = String(a.id ?? '');
+        const t = s.schedules.find((x) => x.id === id);
+        if (!t) return fail(`没有这个定时任务：${id || '（缺少 id）'}。先 action=list 看 id。`);
+        s.removeSchedule(id);
+        return ok(J({ ok: true, removed: id, title: t.title }));
+      }
+      if (action === 'toggle') {
+        const id = String(a.id ?? '');
+        const t = s.schedules.find((x) => x.id === id);
+        if (!t) return fail(`没有这个定时任务：${id || '（缺少 id）'}`);
+        s.updateSchedule(id, { enabled: !t.enabled });
+        return ok(J({ ok: true, id, title: t.title, enabled: !t.enabled }));
+      }
+      const r = createSchedule({ title: a.title ? String(a.title) : undefined, prompt: String(a.prompt ?? ''), repeat: a.repeat, in_minutes: a.in_minutes != null ? Number(a.in_minutes) : undefined, at: a.at ? String(a.at) : undefined, sessionId: ctx.sessionId });
+      if (!r.ok) return fail(J({ error: r.error }));
+      return ok(J({
+        ok: true, id: r.task.id, title: r.task.title, due: fmtDue(r.task.dueAt),
+        dueAt: new Date(r.task.dueAt).toLocaleString('zh-CN'), repeat: r.task.repeat,
+        note: '已写入本地定时任务；应用运行时到点会自动在本会话发一轮消息，输入坞上方能看到倒计时，也能手动取消。',
+      }), `已设定时任务「${r.task.title}」· ${fmtDue(r.task.dueAt)}`);
+    },
+  },
   // ===== 用户澄清 =====
   {
     name: 'ask_user', category: 'ask', description: '向用户发提问卡片（单选/多选/填空 + 固定补充说明），一次最多 3 题。',
@@ -730,12 +780,167 @@ export const TOOLS: ToolDef[] = [
       return ok(J({ status: 'waiting', askId: ask.id, note: '提问卡片已展示给用户，本轮暂停，等待回答后回灌。' }), '已发出提问卡片');
     },
   },
+  {
+    name: 'mcp_list', category: 'system', description: '列出已启用并连接成功的 MCP 服务及其工具（名称、描述、参数结构）。', params: { properties: {} },
+    run: () => ok(J(mcpCatalog().map((t) => ({ server: t.server, tool: t.tool, description: t.description, inputSchema: t.inputSchema })))),
+  },
+  {
+    name: 'mcp_call', category: 'system', description: '调用已启用 MCP 服务上的一个工具，arguments 为该工具参数的 JSON 对象。', params: { properties: { server: { type: 'string', description: 'MCP 服务名称' }, tool: { type: 'string', description: '工具名称' }, arguments: { type: 'object', description: '工具参数对象' } }, required: ['server', 'tool'] }, example: '{"server":"filesystem","tool":"read_file","arguments":{"path":"a.txt"}}',
+    run: async (args) => {
+      if (!args.server || !args.tool) return fail('缺少 server 或 tool');
+      const r = await callMcpTool(String(args.server), String(args.tool), args.arguments && typeof args.arguments === 'object' ? args.arguments : {});
+      return { ok: r.ok, content: r.content };
+    },
+  },
+  // ===== 成果（图表 / 文档 / 网页 / 表格）直接进侧边栏 =====
+  {
+    name: 'draw_chart', category: 'text',
+    description: '整理数据/对比/趋势时立刻画图并在右侧栏直接显示，不要在对话里堆大段数字。',
+    params: {
+      properties: {
+        type: { type: 'string', description: 'bar/hbar/line/area/pie/donut/scatter 或 柱状图/折线图/饼图/环形图/条形图/面积图/散点图' },
+        title: { type: 'string', description: '图表标题' },
+        labels: { type: 'array', items: { type: 'string' }, description: '类目/横轴标签' },
+        series: { type: 'array', items: { type: 'object' }, description: '[{name,data:[数字]}]，多系列可并排/多线' },
+        data: { type: 'array', items: { type: 'object' }, description: '也可传 [{label,value}] 或 [{name,value}] 简化数据' },
+        unit: { type: 'string', description: '单位，如 元/人/%' },
+        subtitle: { type: 'string', description: '副标题' },
+      },
+      required: ['title'],
+    },
+    example: '{"type":"bar","title":"月度开销","labels":["餐饮","交通","房租"],"series":[{"name":"金额","data":[1200,300,2500]}],"unit":"元"}',
+    run: (a, ctx) => {
+      const spec = normalizeChartSpec(a, String(a.title || '数据图表'));
+      const id = busPushArtifact('chart', `${spec.title} · ${chartKindLabel(spec.type)}`, JSON.stringify(spec), { sessionId: ctx.sessionId, autoOpen: true });
+      return ok(J({ artifact_id: id, shown_in_sidebar: true, type: spec.type, labels: spec.labels.length, series: spec.series.map((s) => s.name) }), `图表「${spec.title}」已直接显示在右侧栏`);
+    },
+  },
+  {
+    name: 'present_artifact', category: 'text',
+    description: '把 Markdown/网页 HTML/SVG/表格 CSV/代码/JSON 成品直接展示在右侧栏（自动打开，无需用户点击）。',
+    params: {
+      properties: {
+        kind: { type: 'string', description: 'markdown | html | svg | table | csv | code | json | chart | image' },
+        title: { type: 'string', description: '成果标题' },
+        content: { type: 'string', description: '完整内容：Markdown 原文 / HTML / SVG 源码 / CSV / 代码 / 图表 JSON' },
+        open: { type: 'boolean', description: '是否立即在侧边栏打开，默认 true' },
+      },
+      required: ['kind', 'title', 'content'],
+    },
+    example: '{"kind":"markdown","title":"会议纪要","content":"# 会议纪要\\n..."}',
+    run: (a, ctx) => {
+      const rawKind = String(a.kind || 'markdown').toLowerCase();
+      const kind = rawKind === 'md' ? 'markdown' : rawKind === 'webpage' || rawKind === 'web' ? 'html' : rawKind === 'label' ? 'markdown' : rawKind;
+      let content = String(a.content ?? '');
+      let title = String(a.title || '成果');
+      if (kind === 'chart') {
+        const spec = normalizeChartSpec(content, title);
+        title = `${spec.title} · ${chartKindLabel(spec.type)}`;
+        content = JSON.stringify(spec);
+      }
+      const id = busPushArtifact(kind, title, content, { sessionId: ctx.sessionId, autoOpen: a.open !== false });
+      return ok(J({ artifact_id: id, kind, title, shown_in_sidebar: a.open !== false }), `「${title}」已作为${kind}成果显示在右侧栏`);
+    },
+  },
+  {
+    name: 'make_report', category: 'text',
+    description: '写一份完整 Markdown 报告/方案/整理文档并直接显示在右侧栏，适合总结、分析、汇报。',
+    params: {
+      properties: { title: { type: 'string', description: '报告标题' }, markdown: { type: 'string', description: '完整 Markdown 正文（标题/列表/表格/代码块）' } },
+      required: ['title', 'markdown'],
+    },
+    example: '{"title":"项目周报","markdown":"# 项目周报\\n\\n## 本周进展\\n- ..."}',
+    run: (a, ctx) => {
+      const title = String(a.title || '文档');
+      const id = busPushArtifact('markdown', title, String(a.markdown ?? ''), { sessionId: ctx.sessionId, autoOpen: true });
+      return ok(J({ artifact_id: id, kind: 'markdown', shown_in_sidebar: true }), `文档「${title}」已直接显示在右侧栏`);
+    },
+  },
+  // ===== A2A（Agent2Agent）=====
+  {
+    name: 'a2a_list_agents', category: 'connector',
+    description: '列出可通过 A2A 协作的所有 Agent（小方总控、集群成员、外部 Agent）及其技能与地址。',
+    params: { properties: {}, required: [] },
+    example: '{}',
+    run: async () => {
+      const { listAgentCards } = await import('./a2a');
+      const cards = listAgentCards();
+      return ok(J(cards.map((c) => ({ name: c.name, url: c.url, description: c.description, skills: c.skills.map((s) => s.id + ':' + s.name) }))), `${cards.length} 个 A2A Agent`);
+    },
+  },
+  {
+    name: 'a2a_send_task', category: 'connector',
+    description: '通过 A2A 协议把子任务派给另一个 Agent（集群成员或外部 Agent）并取回结果；可并行派发多个任务。',
+    params: {
+      properties: {
+        target: { type: 'string', description: '目标 Agent 名称 / memberId / AgentCard URL' },
+        prompt: { type: 'string', description: '子任务内容，写清目标、输入与期望输出格式' },
+        skill: { type: 'string', description: '可选技能 id' },
+        wait: { type: 'boolean', description: '是否等待任务完成，默认 true；false 时立即返回任务 id 异步执行' },
+      },
+      required: ['target', 'prompt'],
+    },
+    example: '{"target":"审查员","prompt":"检查 src/core/engine.ts 的工具权限分支","wait":true}',
+    run: async (a) => {
+      const { listAgentCards, sendA2ATask } = await import('./a2a');
+      const target = String(a.target || '');
+      const card = listAgentCards().find((c) => c.name === target || c.url === target || c.url.endsWith('/' + target) || c.x_fangcode?.memberId === target);
+      if (!card) return fail(`找不到 A2A 目标：${target}。可用：${listAgentCards().map((c) => c.name).join('、')}`);
+      const r: any = await sendA2ATask(card.url, String(a.prompt || ''), { skill: a.skill ? String(a.skill) : undefined, blocking: a.wait !== false });
+      if (r?.kind === 'task' && a.wait === false) return ok(J({ task_id: r.id, state: r.status?.state, agent: card.name }), `A2A 任务已派发给 ${card.name}`);
+      const text = r?.artifacts?.[0]?.parts?.map((p: any) => p.text || '').join('\n') || r?.status?.message?.parts?.map((p: any) => p.text || '').join('\n') || JSON.stringify(r).slice(0, 6000);
+      return ok(text.slice(0, 12000), `A2A 任务完成：${card.name}`);
+    },
+  },
+  {
+    name: 'a2a_register_agent', category: 'connector',
+    description: '导入一份外部 A2A AgentCard（JSON）注册为可协作的远程 Agent。',
+    params: { properties: { card_json: { type: 'string', description: '标准 A2A AgentCard JSON（至少含 name、url）' } }, required: ['card_json'] },
+    example: '{"card_json":"{\\"name\\":\\"外部助手\\",\\"url\\":\\"http://127.0.0.1:9999/a2a\\"}"}',
+    run: async (a) => {
+      const { importAgentCardJSON } = await import('./a2a');
+      try {
+        const card = importAgentCardJSON(String(a.card_json || ''));
+        return ok(J({ registered: card.name, url: card.url }), `已注册外部 Agent：${card.name}`);
+      } catch (e: any) { return fail(`导入失败：${e?.message ?? e}`); }
+    },
+  },
+  {
+    name: 'todo_write', category: 'text', description: '更新当前会话任务清单（多步骤任务用；每项含 text 与 pending/in_progress/done）。',
+    params: { properties: { items: { type: 'array', description: '[{text,status}]，完整替换当前清单', items: { type: 'object' } } }, required: ['items'] },
+    run: (a, ctx) => {
+      const raw = Array.isArray(a.items) ? a.items : [];
+      const todos = raw.slice(0, 20).map((x: any, i: number) => {
+        const text = String(typeof x === 'string' ? x : x?.text ?? x?.content ?? '').trim().slice(0, 120);
+        const st = typeof x === 'object' && x ? String(x.status ?? '') : '';
+        return { id: `td_${i + 1}`, text, status: (st === 'done' ? 'done' : st === 'in_progress' ? 'in_progress' : 'pending') as 'pending' | 'in_progress' | 'done' };
+      }).filter((x: any) => x.text);
+      useApp.getState().updateSession(ctx.sessionId, { todos });
+      const done = todos.filter((t: any) => t.status === 'done').length;
+      return ok(J({ updated: todos.length, done, todos }), `任务清单已更新（${done}/${todos.length} 完成）`);
+    },
+  },
 ];
-
 export const TOOL_MAP: Record<string, ToolDef> = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 
-export function toolSchemas(only?: Set<string>) {
-  return TOOLS.filter((t) => !only || only.has(t.name) || t.category === 'self' || t.category === 'ask').map((t) => ({
+/** 按当前输入按需下发工具 schema：无关的重型类别不占上下文，需要时凭关键词自动带回 */
+export function toolRelevant(t: { name: string; category: string }, text?: string): boolean {
+  if (!text) return true;
+  if (t.category === 'media') return /图片|图像|照片|生成图|生图|音频|声音|音乐|视频|波形|频谱|抽帧|联络?表|色板|取色|颜色|图标|svg|栅格|docx|xlsx|pptx|pdf|附件|文档|裁剪|放大|帧/i.test(text);
+  if (t.category === 'skill') return /技能|live|spotlight|dance|sound|动效|动画|生成视频|口播|卡点|配音|音效/i.test(text);
+  if (t.name === 'browse_open') return /https?:\/\/|浏览器|网页|侧边页|网址|打开.{0,6}页/i.test(text);
+  if (t.category === 'cu') return /桌面|操作电脑|自动操作|点击|屏幕|窗口|截图|界面树|uia/i.test(text);
+  if (t.name === 'clipboard_read' || t.name === 'clipboard_write') return /剪贴板|复制|粘贴/i.test(text);
+  if (t.name === 'notify') return /通知|提醒|推送/i.test(text);
+  if (t.name === 'window_list') return /窗口|应用列表|进程|打开了哪些/i.test(text);
+  if (t.name === 'screenshot_full') return /截图|截屏|看.{0,4}屏幕/i.test(text);
+  if (t.name === 'schedule_task') return /定时|每天|每周|每月|工作日|提醒|日程|闹钟|cron|schedule/i.test(text);
+  return true;
+}
+
+export function toolSchemas(only?: Set<string>, contextText?: string) {
+  const prefs = useApp.getState().toolPrefs ?? {};
+  return TOOLS.filter((t) => prefs[t.name]?.enabled !== false && (!only || only.has(t.name) || t.category === 'self' || t.category === 'ask') && (only?.has(t.name) || toolRelevant(t, contextText))).map((t) => ({
     type: 'function' as const,
     function: {
       name: t.name,

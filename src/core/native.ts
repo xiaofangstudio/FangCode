@@ -61,6 +61,26 @@ export async function nativeAppInfo(): Promise<Record<string, unknown> | null> {
   try { return await nativeInvoke<Record<string, unknown>>('app_info'); } catch { return null; }
 }
 
+/** 设置主窗口全屏（F11 状态） */
+export async function nativeSetFullscreen(on: boolean): Promise<boolean> {
+  if (!isTauri()) return false;
+  try { await nativeInvoke('set_fullscreen', { on }); return true; } catch { return false; }
+}
+
+/** 查询主窗口当前是否全屏 */
+export async function nativeIsFullscreen(): Promise<boolean | null> {
+  if (!isTauri()) return null;
+  try { return await nativeInvoke<boolean>('is_fullscreen'); } catch { return null; }
+}
+
+/** 直接退出整个软件进程 */
+export async function nativeQuitApp(): Promise<void> {
+  if (isTauri()) {
+    try { await nativeInvoke('quit_app'); return; } catch { /* fallthrough */ }
+  }
+  try { window.close(); } catch { /* ignore */ }
+}
+
 export async function nativeHeatmap(): Promise<{ usage: { date: string; model: string; tokens: number; cost: number; calls: number }[]; edits: { summary: string; count: number; lastTs: number }[] } | null> {
   if (!isTauri()) return null;
   try { return await nativeInvoke('heatmap_query'); } catch { return null; }

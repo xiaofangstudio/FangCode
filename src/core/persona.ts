@@ -59,9 +59,9 @@ export const PERSONA_PACKS: Record<string, PersonaPack> = {
     avatarFile: 'persona/doubao/avatar.webp',
   },
   custom: {
-    vendor: 'custom', name: '自定义端点', image: '抽象几何图形（非人物）', persona: '通用款', behavior: '中性语气',
+    vendor: 'custom', name: '小方', image: '亮青蓝方块、两只胶囊黑眼睛的小方（官网 小方.jpg）', persona: '小方工作室门面担当', behavior: '中性语气',
     prompt: '',
-    avatarFile: '',
+    avatarFile: 'persona/xiaofang/avatar.jpg',
   },
 };
 

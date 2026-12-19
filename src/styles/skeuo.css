@@ -99,7 +99,7 @@
   word-break: break-word;
   user-select: text;
 }
-.msg-assistant .bubble { padding: 2px 2px 0 30px; color: var(--g-100); user-select: text; word-break: break-word; }
+.msg-assistant .bubble { padding: 2px 2px 0 34px; color: var(--g-100); user-select: text; word-break: break-word; }
 .msg-assistant .bubble p { margin: 0 0 8px; }
 .msg-assistant .bubble p:last-child { margin-bottom: 0; }
 .msg-assistant .bubble code { font-family: var(--font-mono); font-size: 12.5px; background: var(--sk-sunken-bg); border: var(--sk-sunken-border); box-shadow: var(--sk-sunken-shadow); border-radius: 5px; padding: 1px 5px; color: var(--g-100); }
@@ -118,7 +118,7 @@
 .cursor-blink { display: inline-block; width: 7px; height: 15px; margin-left: 2px; vertical-align: -2px; border-radius: 2px; background: var(--g-300); animation: cursorBreath 1.2s ease-in-out infinite; }
 
 /* ---------- 思考状态（CC 式） ---------- */
-.think { padding-left: 30px; display: flex; flex-direction: column; gap: 4px; }
+.think { padding-left: 34px; display: flex; flex-direction: column; gap: 4px; }
 .think-line { display: flex; align-items: center; gap: 8px; font-size: var(--fs-13); color: var(--g-300); min-height: 22px; }
 .think-glyph { width: 20px; height: 20px; display: grid; place-items: center; color: var(--g-200); font-size: 16px; line-height: 1; flex-shrink: 0; }
 .think-glyph.star { font-family: "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", "Microsoft YaHei", sans-serif; }
@@ -151,7 +151,7 @@
 .ring-think circle { fill: none; stroke: var(--g-300); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 40 60; transform-origin: center; animation: ringDraw 1.3s linear infinite; }
 
 /* ---------- 工具卡片 ---------- */
-.tool-card { margin-left: 30px; border-radius: var(--r-2); background: var(--glass-bg); border: var(--sk-raised-border); box-shadow: var(--sk-raised-shadow); overflow: hidden; animation: cardIn var(--d-3) var(--spring); }
+.tool-card { margin-left: 34px; border-radius: var(--r-2); background: var(--glass-bg); border: var(--sk-raised-border); box-shadow: var(--sk-raised-shadow); overflow: hidden; animation: cardIn var(--d-3) var(--spring); }
 .tool-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; font-size: var(--fs-13); }
 .tool-head:hover { background: rgba(14, 17, 20, 0.03); }
 .tool-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--g-500); flex-shrink: 0; }
@@ -338,7 +338,7 @@ kbd { font-family: var(--font-mono); font-size: 11px; padding: 1px 5px; border-r
 .heat-legend i { width: 12px; height: 12px; border-radius: 3px; display: block; }
 
 /* 提问卡片 */
-.ask-card { margin-left: 30px; border-radius: var(--r-3); background: var(--glass-bg); border: var(--sk-raised-border); box-shadow: var(--sk-raised-shadow); padding: 12px; display: flex; flex-direction: column; gap: 10px; animation: cardIn var(--d-3) var(--spring); }
+.ask-card { margin-left: 34px; border-radius: var(--r-3); background: var(--glass-bg); border: var(--sk-raised-border); box-shadow: var(--sk-raised-shadow); padding: 12px; display: flex; flex-direction: column; gap: 10px; animation: cardIn var(--d-3) var(--spring); }
 .ask-q { display: flex; flex-direction: column; gap: 6px; }
 .ask-title { font-weight: 600; color: var(--g-050); font-size: var(--fs-13); }
 .ask-why { font-size: var(--fs-12); color: var(--g-400); }
@@ -353,7 +353,7 @@ kbd { font-family: var(--font-mono); font-size: 11px; padding: 1px 5px; border-r
 .ask-more-input { animation: panelOpen var(--d-3) var(--spring); margin-top: 4px; width: 100%; }
 .ask-supp { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid rgba(14, 17, 20, 0.07); }
 .ask-supp label { font-size: var(--fs-12); color: var(--g-300); font-weight: 500; }
-.ask-answered { margin-left: 30px; border-radius: var(--r-2); background: rgba(14, 17, 20, 0.035); border: 1px dashed rgba(14, 17, 20, 0.12); padding: 8px 12px; font-size: var(--fs-12); color: var(--g-300); display: flex; flex-direction: column; gap: 3px; }
+.ask-answered { margin-left: 34px; border-radius: var(--r-2); background: rgba(14, 17, 20, 0.035); border: 1px dashed rgba(14, 17, 20, 0.12); padding: 8px 12px; font-size: var(--fs-12); color: var(--g-300); display: flex; flex-direction: column; gap: 3px; }
 .ask-answered b { color: var(--g-100); font-weight: 600; }
 
 /* 子 Agent 卡片树 / 集群 */

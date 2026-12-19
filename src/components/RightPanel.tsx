@@ -4,6 +4,8 @@ import { useApp } from '../core/store';
 import { TOOL_MAP } from '../core/tools';
 import { applySnapshot, rollbackSnapshot, proposeSelfMod } from '../core/selfmod';
 import { Icon } from './Icon';
+import { ArtifactView } from './ArtifactView';
+import { useWorkspace } from '../core/workspace';
 
 function IntrospectTab() {
   const [out, setOut] = useState<Record<string, string>>({});
@@ -12,8 +14,8 @@ function IntrospectTab() {
   const balance = useApp((s) => s.balance);
   const settings = useApp((s) => s.settings);
   const auditCount = useApp((s) => s.audit.length);
-  const tools = ['self.model', 'self.balance', 'self.tools', 'self.settings', 'self.ui_tree', 'self.tokens', 'self.icons', 'self.plugins', 'self.skills', 'self.agents', 'self.heatmap'];
-  const labels: Record<string, string> = { 'self.model': '模型', 'self.balance': '余额', 'self.tools': '工具', 'self.settings': '设置', 'self.ui_tree': '界面树', 'self.tokens': '令牌', 'self.icons': '图标', 'self.plugins': '插件', 'self.skills': '技能', 'self.agents': '集群', 'self.heatmap': '热力图' };
+  const tools = ['self_model', 'self_balance', 'self_tools', 'self_settings', 'self_ui_tree', 'self_tokens', 'self_icons', 'self_plugins', 'self_skills', 'self_agents', 'self_heatmap'];
+  const labels: Record<string, string> = { 'self_model': '模型', 'self_balance': '余额', 'self_tools': '工具', 'self_settings': '设置', 'self_ui_tree': '界面树', 'self_tokens': '令牌', 'self_icons': '图标', 'self_plugins': '插件', 'self_skills': '技能', 'self_agents': '集群', 'self_heatmap': '热力图' };
   const run = async (name: string) => {
     setBusy(name);
     const def = TOOL_MAP[name];
@@ -170,8 +172,8 @@ function ArtifactsTab() {
   const pinned = artifacts.filter((a) => a.pinned);
   const rest = artifacts.filter((a) => !a.pinned);
   const item = (a: typeof artifacts[number]) => (
-    <div key={a.id} className={`artifact-item ${a.pinned ? 'pinned' : ''} ${sel === a.id ? 'active' : ''}`} onClick={() => setSel(a.id)}>
-      <Icon name={a.kind === 'image' ? 'image' : 'file-text'} size={14} />
+    <div key={a.id} className={`artifact-item ${a.pinned ? 'pinned' : ''} ${sel === a.id ? 'active' : ''}`} onClick={() => { setSel(a.id); useWorkspace.getState().openArtifact(a.id, { title: a.title }); }} data-tip="点击在右侧栏打开">
+      <Icon name={a.kind === 'chart' ? 'layers' : a.kind === 'image' ? 'image' : a.kind === 'html' || a.kind === 'svg' ? 'globe' : a.kind === 'table' || a.kind === 'csv' ? 'box' : a.kind === 'code' || a.kind === 'json' ? 'code' : 'file-text'} size={14} />
       <span className="grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.title}</span>
       <button className="btn small icon ghost" style={{ height: 20, width: 20 }} data-tip={a.pinned ? '取消钉住' : '钉住'} onClick={(e) => { e.stopPropagation(); useApp.setState({ artifacts: useApp.getState().artifacts.map((x) => x.id === a.id ? { ...x, pinned: !x.pinned } : x) }); }}><Icon name="pin" size={12} /></button>
     </div>
@@ -184,8 +186,7 @@ function ArtifactsTab() {
       {cur && (
         <div className="card sunken" style={{ padding: 8 }}>
           <div className="row" style={{ justifyContent: 'space-between' }}><b style={{ fontSize: 12 }}>{cur.title}</b><span className="tag">{cur.kind}</span></div>
-          {cur.kind === 'image' && cur.content ? <img className="preview-img img-pin" src={cur.content} alt={cur.title} style={{ maxHeight: 260, marginTop: 6 }} />
-            : <pre className="tool-io" style={{ marginTop: 6, maxHeight: 220 }}>{cur.content?.slice(0, 3000) ?? '（无内容）'}</pre>}
+          <div style={{ maxHeight: 320, overflow: 'auto', marginTop: 6 }}><ArtifactView artifact={cur} compact /></div>
         </div>
       )}
     </div>

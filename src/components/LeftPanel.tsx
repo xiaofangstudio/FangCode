@@ -17,6 +17,14 @@ import { appConfirm } from './Dialogs';
 import { proposeSelfMod } from '../core/selfmod';
 import { IMAGE_PRESETS, imageProtocolLabel, type ImagePreset } from '../core/imagegen';
 import type { ImageModelConfig, ImageProtocol } from '../core/types';
+import { closeFullscreenFlow } from '../core/fullscreen';
+import { McpPanel } from './McpPanel';
+import { GitPanel } from './GitPanel';
+import { XiaofangPanel } from './XiaofangPanel';
+import { ConnectorsSection } from './ConnectorsSection';
+import { A2APanel } from './A2APanel';
+import { ToolsPanel } from './ToolsPanel';
+import { StudioPanel } from './StudioPanel';
 
 function SessionsPanel() {
   const sessions = useApp((s) => s.sessions);
@@ -304,6 +312,8 @@ function ModelsPanel() {
 
       <ImageModelsSection />
 
+      <ConnectorsSection />
+
       <div className="section-label">连接自己的 API / 供应商</div>
       <GuideBox title="自定义供应商" steps={API_STEPS} ui="provider-guide" open={false} />
       {providers.map((p) => {
@@ -477,7 +487,7 @@ function SkillsPanel() {
         const on = raw ? raw === 'on' : k.defaultOn;
         const eff = effective.has(k.id);
         return (
-          <div key={k.id} className="card" style={{ padding: '8px 10px' }}>
+          <div key={k.id} className="card" style={{ padding: '8px 10px', minWidth: 0 }}>
             <div className="row" style={{ gap: 6 }}>
               <span className="grow" style={{ cursor: 'pointer' }} onClick={() => setExpanded(expanded === k.id ? null : k.id)}>
                 <b style={{ fontSize: 12.5, color: 'var(--g-050)' }}>{k.name}</b>
@@ -486,7 +496,7 @@ function SkillsPanel() {
               <span className="tag">{k.tokenCost} tok</span>
               <button className={`switch ${on ? 'on' : ''}`} onClick={() => useApp.getState().toggleSkill(k.id, layer)} aria-label={`切换 ${k.name}`}><i /></button>
             </div>
-            <div className="faint" style={{ fontSize: 11.5, marginTop: 3 }}>{k.desc}</div>
+            <div className="faint" style={{ fontSize: 11.5, marginTop: 3, overflowWrap: 'anywhere' }}>{k.desc}</div>
             <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
               <span className={`tag ${k.category === 'code' ? 'signal' : k.category === 'writing' ? '' : k.category === 'motion' ? 'ok' : 'warn'}`}>{{ code: '代码', writing: '写作', life: '生活', motion: '动效' }[k.category]}</span>
               {k.positions.map((p) => <span key={p} className="tag">{{ inject: '注入', wrap: '工具包装', post: '后置审查' }[p]}</span>)}
@@ -586,14 +596,22 @@ function AssetsPanel() {
 
 export function LeftPanel() {
   const panel = useApp((s) => s.activePanel);
+  const fsOn = useApp((s) => s.fsOn);
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [panel]);
-  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格' };
+  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格', mcp: 'MCP 服务', git: 'Git 提交树', xiaofang: '小方', a2a: 'A2A 协作', tools: '工具所有权', studio: '创作工作台' };
+  const onCloseFullscreen = closeFullscreenFlow;
   return (
     <>
+      {fsOn && (
+        <div className="fs-close-bar" data-ui="fullscreen-bar">
+          <span className="fs-close-tip">全屏</span>
+          <button className="fs-close-btn" data-ui="fullscreen-close" data-tip="关闭软件" aria-label="关闭软件" onClick={onCloseFullscreen}><Icon name="x" size={15} sw={2.2} /></button>
+        </div>
+      )}
       {panel !== 'sessions' && (
         <div className="panel-head" data-ui="left-panel-head">
-          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets' }[panel]} size={15} />
+          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets', mcp: 'terminal2', git: 'git-branch', xiaofang: 'circle-dot', a2a: 'globe', tools: 'shield', studio: 'palette' }[panel]} size={15} />
           <span className="grow">{titles[panel]}</span>
           <button className="btn small ghost" onClick={() => useApp.getState().setPanel('sessions')} data-tip="回到会话列表"><Icon name="x" size={13} /></button>
         </div>
@@ -608,6 +626,12 @@ export function LeftPanel() {
         {panel === 'settings' && <SettingsPanel />}
         {panel === 'glossary' && <GlossaryPanel />}
         {panel === 'assets' && <AssetsPanel />}
+        {panel === 'mcp' && <McpPanel />}
+        {panel === 'git' && <GitPanel />}
+        {panel === 'xiaofang' && <XiaofangPanel />}
+        {panel === 'a2a' && <A2APanel />}
+        {panel === 'tools' && <ToolsPanel />}
+        {panel === 'studio' && <StudioPanel />}
       </div>
     </>
   );

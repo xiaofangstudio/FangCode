@@ -42,11 +42,14 @@ export async function* chatStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   yield* openaiStream(req);
 }
 
+const apiToolName = (name: string) => String(name ?? '').replace(/[^a-zA-Z0-9_-]/g, '_');
+const safeTools = (tools: ToolSchema[]) => tools.map((t) => ({ ...t, function: { ...t.function, name: apiToolName(t.function.name) } }));
+
 function toOpenAIMessages(messages: ChatMsg[]) {
   return messages.map((m) => {
     if (m.role === 'tool') return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
     if (m.role === 'assistant' && m.toolCalls?.length) {
-      return { role: 'assistant', content: m.content || null, tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args } })) };
+      return { role: 'assistant', content: m.content || null, tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: apiToolName(c.name), arguments: c.args } })) };
     }
     return { role: m.role, content: m.content };
   });
@@ -71,7 +74,7 @@ async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     model: req.model, messages: toOpenAIMessages(req.messages), stream: true, temperature: req.temperature, top_p: req.topP,
     stream_options: { include_usage: true },
   };
-  if (req.tools.length) body.tools = req.tools;
+  if (req.tools.length) body.tools = safeTools(req.tools);
   // 高速模式：OpenAI 官方接口走 priority 服务层（更快，按更高档计费）；第三方兼容接口不发送未支持字段
   if (req.fast && /(^|\.)api\.openai\.com/i.test(base)) body.service_tier = 'priority';
   const res = await fetch(url, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
@@ -143,7 +146,7 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     } else if (m.role === 'assistant' && m.toolCalls?.length) {
       const blocks: any[] = [];
       if (m.content) blocks.push({ type: 'text', text: m.content });
-      for (const c of m.toolCalls) { let input: unknown = {}; try { input = JSON.parse(c.args || '{}'); } catch { input = {}; } blocks.push({ type: 'tool_use', id: c.id, name: c.name, input }); }
+      for (const c of m.toolCalls) { let input: unknown = {}; try { input = JSON.parse(c.args || '{}'); } catch { input = {}; } blocks.push({ type: 'tool_use', id: c.id, name: apiToolName(c.name), input }); }
       msgs.push({ role: 'assistant', content: blocks });
     } else {
       msgs.push({ role: m.role, content: m.content });
@@ -151,7 +154,7 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   }
   const body: Record<string, unknown> = {
     model: req.model, max_tokens: 4096, system: sys || undefined, messages: msgs, stream: true, temperature: req.temperature,
-    tools: req.tools.map((t) => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })),
+    tools: req.tools.map((t) => ({ name: apiToolName(t.function.name), description: t.function.description, input_schema: t.function.parameters })),
   };
   const res = await fetch(url, {
     method: 'POST', signal: req.signal,
@@ -294,8 +297,8 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     }
     if (isHeat) {
       yield* pushReasoning(think('用户想看热力图与统计。拉取真实的自省数据：改动热区和用量热点，再读模型状态做校验。'));
-      yield { type: 'tool_call', id: 'call_h1', name: 'self.heatmap', args: '{}' };
-      yield { type: 'tool_call', id: 'call_m1', name: 'self.model', args: '{}' };
+      yield { type: 'tool_call', id: 'call_h1', name: 'self_heatmap', args: '{}' };
+      yield { type: 'tool_call', id: 'call_m1', name: 'self_model', args: '{}' };
       yield { type: 'done' }; return;
     }
     if (isReview) {
@@ -310,8 +313,8 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     }
     // 默认：先读自省数据
     yield* pushReasoning(think('先读一下自身运行时状态（模型、技能、界面树摘要），再回答用户。'));
-    yield { type: 'tool_call', id: 'call_d1', name: 'self.model', args: '{}' };
-    yield { type: 'tool_call', id: 'call_d2', name: 'self.skills', args: '{}' };
+    yield { type: 'tool_call', id: 'call_d1', name: 'self_model', args: '{}' };
+    yield { type: 'tool_call', id: 'call_d2', name: 'self_skills', args: '{}' };
     yield { type: 'done' }; return;
   }
 
@@ -364,7 +367,7 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     yield { type: 'done' }; return;
   }
   if (isHeat) {
-    const heat = toolMsgs.find((m) => m.toolName === 'self.heatmap');
+    const heat = toolMsgs.find((m) => m.toolName === 'self_heatmap');
     let summary = '还没有审计数据。';
     try {
       const j = JSON.parse(heat?.content ?? '{}');
@@ -394,9 +397,9 @@ async function* mockStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   }
   // 默认收尾
   let modelName = '未知', skillOn: string[] = [];
-  try { modelName = JSON.parse(toolMsgs.find((m) => m.toolName === 'self.model')?.content ?? '{}').model ?? '未知'; } catch { /* ignore */ }
+  try { modelName = JSON.parse(toolMsgs.find((m) => m.toolName === 'self_model')?.content ?? '{}').model ?? '未知'; } catch { /* ignore */ }
   try {
-    const sk = JSON.parse(toolMsgs.find((m) => m.toolName === 'self.skills')?.content ?? '{}');
+    const sk = JSON.parse(toolMsgs.find((m) => m.toolName === 'self_skills')?.content ?? '{}');
     skillOn = Object.entries({ ...sk.global, ...sk.project, ...sk.session }).filter(([, v]) => v === 'on').map(([k]) => k).slice(0, 6);
   } catch { /* ignore */ }
   const txt = `我是 FangCode，当前模型 \`${modelName}\`${skillOn.length ? `，已启用：${skillOn.join('、')}` : ''}。\n\n可以试试：\n\n- 「把右栏收起」「主色换暖一点」\n- 「把主按钮颜色改一下」\n- 「看热力图」「审查代码」「跑测试」\n- 「帮我选一个风格」\n\n当前为本地模拟模式。`;

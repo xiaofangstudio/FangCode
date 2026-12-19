@@ -24,13 +24,13 @@ export function Dialogs() {
   return (
     <>
       {confirm && (
-        <div className="dialog-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) cancelConfirm(); }}>
+        <div className="dialog-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !confirm.sticky) cancelConfirm(); }}>
           <div className="dialog" style={{ width: 'min(440px, 92vw)' }} data-ui="confirm-dialog">
-            <div className="dialog-head"><Icon name="shield" size={18} style={{ color: 'var(--warn)' }} />{confirm.title}</div>
+            <div className="dialog-head"><Icon name={confirm.tone === 'danger' ? 'alert' : 'shield'} size={18} style={{ color: confirm.tone === 'danger' ? 'var(--error)' : 'var(--warn)' }} />{confirm.title}</div>
             <div className="dialog-body selectable">{confirm.body}</div>
             <div className="dialog-foot">
-              <button className="btn" onClick={cancelConfirm}>取消</button>
-              <button className="btn primary" onClick={() => { const ok = confirm.onOk; useApp.getState().setConfirm(null); ok(); }}>确认执行</button>
+              <button className="btn" onClick={cancelConfirm} data-ui="confirm-cancel">{confirm.cancelLabel ?? '取消'}</button>
+              <button className={`btn ${confirm.tone === 'danger' ? 'danger-solid' : 'primary'}`} onClick={() => { const ok = confirm.onOk; useApp.getState().setConfirm(null); ok(); }}>{confirm.okLabel ?? '确认执行'}</button>
             </div>
           </div>
         </div>

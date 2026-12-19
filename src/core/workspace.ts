@@ -2,7 +2,7 @@
 import { create } from 'zustand';
 import { extOfPath, IMAGE_EXT, MD_EXT, TEXT_EXT, isWebUrl, normalizeUrl, baseName } from './localfs';
 
-export type ViewerKind = 'url' | 'text' | 'markdown' | 'image' | 'file';
+export type ViewerKind = 'url' | 'text' | 'markdown' | 'image' | 'file' | 'artifact';
 export interface ViewerTab { id: string; kind: ViewerKind; title: string; source: string; ext?: string; ts: number }
 export type DeckMode = 'viewer' | 'canvas';
 export interface CanvasItem {
@@ -44,6 +44,7 @@ interface WorkspaceState {
   canvasPanX: number;
   canvasPanY: number;
   openViewer: (source: string, opts?: { title?: string; kind?: ViewerKind; ext?: string; switchMode?: boolean }) => string;
+  openArtifact: (id: string, opts?: { title?: string }) => string;
   openCanvas: () => void;
   closeDeck: () => void;
   toggleDeck: () => void;
@@ -87,6 +88,14 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       return existing.id;
     }
     const tab: ViewerTab = { id: uid('vt_'), kind, title: opts?.title || titleOfSource(src, opts?.ext), source: src, ext: opts?.ext || extOfPath(src), ts: Date.now() };
+    set((s) => ({ tabs: [...s.tabs, tab].slice(-24), activeId: tab.id, deckOpen: true, deckMode: 'viewer' }));
+    return tab.id;
+  },
+  openArtifact: (id, opts) => {
+    const src = 'artifact:' + id;
+    const existing = get().tabs.find((t) => t.source === src);
+    if (existing) { set({ activeId: existing.id, deckOpen: true, deckMode: 'viewer' }); return existing.id; }
+    const tab: ViewerTab = { id: uid('vt_'), kind: 'artifact', title: opts?.title || '成果', source: src, ext: 'artifact', ts: Date.now() };
     set((s) => ({ tabs: [...s.tabs, tab].slice(-24), activeId: tab.id, deckOpen: true, deckMode: 'viewer' }));
     return tab.id;
   },

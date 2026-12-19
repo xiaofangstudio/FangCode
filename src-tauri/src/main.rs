@@ -4,12 +4,27 @@
 
 use fangcode_core::Core;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use tauri::Manager;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[derive(Default)]
+struct VoiceState {
+    child: Option<Child>,
+    lines: Vec<String>,
+    gen: u64,
+    active: bool,
+    stop_file: Option<PathBuf>,
+}
 
 struct AppState {
     core: Mutex<Option<Core>>,
+    voice: Arc<Mutex<VoiceState>>,
 }
 
 fn db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -340,10 +355,11 @@ fn write_workspace_binary(root: String, path: String, data_base64: String) -> Re
 const SHELL_ALLOW: &[&str] = &[
     "node", "npm", "npx", "pnpm", "yarn", "git", "cargo", "rustc", "python", "python3", "pip", "pip3",
     "tsc", "vite", "dir", "ls", "type", "cat", "echo", "pwd", "where", "whoami", "ver", "tasklist", "ipconfig",
+    "gh", "cloudflare", "wrangler", "vercel", "netlify", "supabase", "docker",
 ];
 
 #[tauri::command]
-fn run_shell(cmd: String, cwd: Option<String>) -> Result<serde_json::Value, String> {
+fn run_shell(cmd: String, cwd: Option<String>, env: Option<Vec<String>>) -> Result<serde_json::Value, String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() { return Err("命令为空".into()); }
     let first = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
@@ -365,6 +381,7 @@ fn run_shell(cmd: String, cwd: Option<String>) -> Result<serde_json::Value, Stri
         command = std::process::Command::new("sh");
         command.args(["-c", trimmed]);
     }
+    if let Some(vars) = env { for kv in vars { if let Some((k, v)) = kv.split_once('=') { command.env(k.trim(), v); } } }
     command.current_dir(&workdir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
@@ -490,13 +507,18 @@ const BUILTIN_SKILL_FILES: &[(&str, &[(&str, &[u8])])] = &[
         ("scripts/check_image.py", include_bytes!("../../assets/skills/live/scripts/check_image.py")),
         ("setup.sh", include_bytes!("../../assets/skills/live/setup.sh")),
     ]),
+    ("spotlight", &[
+        ("SKILL.md", include_bytes!("../../assets/skills/spotlight/SKILL.md")),
+        ("scripts/render_light_spotlight.py", include_bytes!("../../assets/skills/spotlight/scripts/render_light_spotlight.py")),
+        ("assets/light_spotlight_template.html", include_bytes!("../../assets/skills/spotlight/assets/light_spotlight_template.html")),
+    ]),
 ];
 
-/// 把内置技能（dance / sound / live）的脚本、参考文档与默认 BGM 释放到 <项目>/.fangcode/skills/<skill>/
+/// 把内置技能（dance / sound / live / spotlight）的脚本、参考文档与默认资源释放到 <项目>/.fangcode/skills/<skill>/
 #[tauri::command]
 fn extract_builtin_skill(skill: String, root: String) -> Result<serde_json::Value, String> {
     let files = BUILTIN_SKILL_FILES.iter().find(|(id, _)| *id == skill).map(|(_, f)| *f)
-        .ok_or_else(|| format!("未知内置技能：{}（可用：dance、sound、live）", skill))?;
+        .ok_or_else(|| format!("未知内置技能：{}（可用：dance、sound、live、spotlight）", skill))?;
     let base = PathBuf::from(&root);
     if !base.is_dir() { return Err(format!("项目文件夹不存在：{}", root)); }
     let dest = base.join(".fangcode").join("skills").join(&skill);
@@ -510,13 +532,315 @@ fn extract_builtin_skill(skill: String, root: String) -> Result<serde_json::Valu
     Ok(serde_json::json!({ "dir": dest.to_string_lossy(), "count": names.len(), "files": names }))
 }
 
+// ---------- 窗口全屏（F11 状态）与退出 ----------
+#[tauri::command]
+fn set_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+    let w = app.get_webview_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
+    w.set_fullscreen(on).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn is_fullscreen(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_fullscreen().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+// ---------- Git 可视化提交树（结构化 DAG + 泳道布局） ----------
+fn git_out(repo: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    let dir = PathBuf::from(repo);
+    if !dir.is_dir() { return Err(format!("目录不存在：{}", repo)); }
+    std::process::Command::new("git")
+        .arg("-C").arg(&dir).args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output().map_err(|e| format!("git 启动失败：{e}"))
+}
+
+#[tauri::command]
+fn git_graph(repo: String, limit: Option<u32>) -> Result<serde_json::Value, String> {
+    let maxn = limit.unwrap_or(240).clamp(1, 1000);
+    let n = format!("-n{}", maxn);
+    let fmt = "--pretty=format:%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e";
+    let out = git_out(&repo, &["log", &n, "--date-order", fmt])?;
+    let branch_out = git_out(&repo, &["branch", "--show-current"]).ok();
+    let branch = branch_out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if !out.status.success() {
+        return Ok(serde_json::json!({ "ok": false, "error": String::from_utf8_lossy(&out.stderr).trim(), "commits": [], "edges": [], "branch": branch }));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut raw: Vec<(String, Vec<String>, String, i64, String, String)> = Vec::new();
+    for rec in text.split('\u{1e}') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        if rec.trim().is_empty() { continue; }
+        let f: Vec<&str> = rec.split('\u{1f}').collect();
+        if f.len() < 6 { continue; }
+        let parents: Vec<String> = f[1].split_whitespace().map(|x| x.to_string()).collect();
+        raw.push((f[0].to_string(), parents, f[2].to_string(), f[3].parse::<i64>().unwrap_or(0), f[4].to_string(), f[5].to_string()));
+    }
+    let mut active: Vec<Option<String>> = Vec::new();
+    let mut lane_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut commits: Vec<serde_json::Value> = Vec::new();
+    let mut edges: Vec<serde_json::Value> = Vec::new();
+    let mut row = 0usize;
+    for (hash, parents, author, time, subject, refs) in raw.iter() {
+        let lane_idx = if let Some(l) = active.iter().position(|x| x.as_deref() == Some(hash.as_str())) {
+            l
+        } else if let Some(l) = active.iter().position(|x| x.is_none()) {
+            active[l] = Some(hash.clone()); l
+        } else { active.push(Some(hash.clone())); active.len() - 1 };
+        lane_of.insert(hash.clone(), lane_idx);
+        for (pi, par) in parents.iter().enumerate() {
+            let pl = if let Some(existing) = active.iter().position(|x| x.as_deref() == Some(par.as_str())) {
+                if pi == 0 && existing != lane_idx { active[lane_idx] = None; }
+                existing
+            } else if pi == 0 {
+                active[lane_idx] = Some(par.clone()); lane_idx
+            } else if let Some(free) = active.iter().position(|x| x.is_none()) {
+                active[free] = Some(par.clone()); free
+            } else { active.push(Some(par.clone())); active.len() - 1 };
+            if pi == 0 && active[lane_idx].as_deref() != Some(par.as_str()) { active[lane_idx] = None; }
+            edges.push(serde_json::json!({ "from": hash, "to": par, "fromLane": lane_idx, "toLane": pl, "fromRow": row, "color": lane_idx % 8 }));
+        }
+        if parents.is_empty() { active[lane_idx] = None; }
+        commits.push(serde_json::json!({
+            "hash": hash, "short": &hash[..hash.len().min(7)], "author": author, "time": time,
+            "subject": subject, "refs": refs, "lane": lane_idx, "row": row, "parents": parents
+        }));
+        row += 1;
+    }
+    let st = git_out(&repo, &["status", "--porcelain"]).ok();
+    let changes: Vec<String> = st.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|x| x.to_string()).collect()).unwrap_or_default();
+    let lanes = commits.iter().filter_map(|c| c.get("lane").and_then(|v| v.as_u64())).max().map(|m| m + 1).unwrap_or(1);
+    Ok(serde_json::json!({ "ok": true, "branch": branch, "commits": commits, "edges": edges, "changes": changes, "lanes": lanes }))
+}
+
+#[tauri::command]
+fn git_show(repo: String, rev: String) -> Result<serde_json::Value, String> {
+    let safe: String = rev.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '~' || *c == '^').collect();
+    if safe.is_empty() { return Err("版本号为空".into()); }
+    let out = git_out(&repo, &["show", "--stat", "--patch", "--no-color", &safe])?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    if s.chars().count() > 16000 { s = s.chars().take(16000).collect::<String>() + "\n…（已截断）"; }
+    Ok(serde_json::json!({ "ok": out.status.success(), "text": s, "error": String::from_utf8_lossy(&out.stderr) }))
+}
+
+#[tauri::command]
+fn git_action(repo: String, action: String, rev: String) -> Result<serde_json::Value, String> {
+    let safe: String = rev.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '~' || *c == '^').collect();
+    if safe.is_empty() { return Err("版本号为空".into()); }
+    let out = match action.as_str() {
+        "checkout" => git_out(&repo, &["checkout", &safe])?,
+        "cherry-pick" => git_out(&repo, &["cherry-pick", &safe])?,
+        "revert" => git_out(&repo, &["revert", "--no-edit", &safe])?,
+        "reset-hard" => git_out(&repo, &["reset", "--hard", &safe])?,
+        "reset-soft" => git_out(&repo, &["reset", "--soft", &safe])?,
+        _ => return Err(format!("不支持的 Git 操作：{}", action)),
+    };
+    Ok(serde_json::json!({
+        "ok": out.status.success(),
+        "stdout": String::from_utf8_lossy(&out.stdout).to_string(),
+        "stderr": String::from_utf8_lossy(&out.stderr).to_string(),
+    }))
+}
+
+// ---------- MCP stdio 客户端（探测工具 / 调用工具） ----------
+fn mcp_spawn_io(cmdline: &str, env: &[String], stdin_data: String, timeout_sec: u64) -> Result<(String, String), String> {
+    let mut command;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command = std::process::Command::new("cmd");
+        command.args(["/C", cmdline]);
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    { command = std::process::Command::new("sh"); command.args(["-c", cmdline]); }
+    for kv in env {
+        if let Some((k, v)) = kv.split_once('=') { command.env(k.trim(), v.trim()); }
+    }
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("启动 MCP 服务失败：{e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = sin.write_all(stdin_data.as_bytes());
+        let _ = sin.flush();
+    }
+    let mut so = child.stdout.take().ok_or("无法读取 stdout")?;
+    let mut se = child.stderr.take().ok_or("无法读取 stderr")?;
+    let t1 = std::thread::spawn(move || { let mut s = String::new(); use std::io::Read; let _ = so.read_to_string(&mut s); s });
+    let t2 = std::thread::spawn(move || { let mut s = String::new(); use std::io::Read; let _ = se.read_to_string(&mut s); s });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed().as_secs() >= timeout_sec {
+                    let _ = child.kill(); let _ = child.wait(); break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let o = t1.join().unwrap_or_default();
+    let e = t2.join().unwrap_or_default();
+    Ok((o, e))
+}
+
+fn mcp_handshake(name: &str, args: &[String], env: &[String]) -> String {
+    let cmdline = [name.to_string(), args.join(" ")].join(" ").trim().to_string();
+    let mut payload = String::new();
+    payload.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"FangCode\",\"version\":\"1.0\"}}}\n");
+    payload.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    payload
+}
+
+#[tauri::command]
+fn mcp_probe(command: String, args: Vec<String>, env: Vec<String>, timeout_sec: Option<u64>) -> Result<serde_json::Value, String> {
+    let mut input = mcp_handshake(&command, &args, &env);
+    input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n");
+    let cmdline = [command.clone(), args.join(" ")].join(" ").trim().to_string();
+    let (stdout, stderr) = mcp_spawn_io(&cmdline, &env, input, timeout_sec.unwrap_or(12))?;
+    let mut tools: Vec<serde_json::Value> = Vec::new();
+    let mut server_info = serde_json::Value::Null;
+    for line in stdout.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if v.get("id") == Some(&serde_json::json!(2)) {
+                if let Some(arr) = v.pointer("/result/tools").and_then(|x| x.as_array()) { tools.extend(arr.clone()); }
+            }
+            if v.get("id") == Some(&serde_json::json!(1)) {
+                server_info = v.pointer("/result/serverInfo").cloned().unwrap_or(serde_json::Value::Null);
+            }
+        }
+    }
+    Ok(serde_json::json!({ "ok": !tools.is_empty(), "tools": tools, "serverInfo": server_info, "stdout": stdout.chars().take(4000).collect::<String>(), "stderr": stderr.chars().take(2000).collect::<String>() }))
+}
+
+#[tauri::command]
+fn mcp_call(command: String, args: Vec<String>, env: Vec<String>, tool: String, arguments: serde_json::Value, timeout_sec: Option<u64>) -> Result<serde_json::Value, String> {
+    let mut input = mcp_handshake(&command, &args, &env);
+    input.push_str(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":arguments}}).to_string());
+    input.push('\n');
+    let cmdline = [command.clone(), args.join(" ")].join(" ").trim().to_string();
+    let (stdout, stderr) = mcp_spawn_io(&cmdline, &env, input, timeout_sec.unwrap_or(40))?;
+    let mut result = serde_json::Value::Null;
+    for line in stdout.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if v.get("id") == Some(&serde_json::json!(3)) { result = v; }
+        }
+    }
+    Ok(serde_json::json!({ "ok": result.get("error").is_none() && !result.is_null(), "result": result, "stderr": stderr.chars().take(2000).collect::<String>() }))
+}
+
+// ---------- 语音识别（Windows 本机 System.Speech，离线可用） ----------
+fn kill_voice_child(g: &mut VoiceState) {
+    if let Some(mut c) = g.child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(p) = g.stop_file.take() {
+        let _ = fs::remove_file(p);
+    }
+    g.active = false;
+}
+
+#[tauri::command]
+fn voice_start(app: tauri::AppHandle, st: tauri::State<'_, AppState>, lang: Option<String>) -> Result<bool, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, st, lang);
+        return Err("当前系统暂不支持本机语音识别".into());
+    }
+    #[cfg(windows)]
+    {
+        let mut g = st.voice.lock().map_err(|e| e.to_string())?;
+        kill_voice_child(&mut g);
+        g.lines.clear();
+        g.gen = g.gen.wrapping_add(1);
+        let my_gen = g.gen;
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let script_path = dir.join("voice_listen.ps1");
+        fs::write(&script_path, include_str!("voice_listen.ps1")).map_err(|e| e.to_string())?;
+        let stop_file = dir.join("voice_stop.flag");
+        let _ = fs::remove_file(&stop_file);
+        let lang = lang.filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "zh-CN".to_string());
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script_path)
+            .arg("-Lang")
+            .arg(&lang)
+            .arg("-StopFile")
+            .arg(&stop_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.creation_flags(0x08000000);
+        let mut child = cmd.spawn().map_err(|e| format!("无法启动语音识别：{e}"))?;
+        let stdout = child.stdout.take();
+        let lines_arc = st.voice.clone();
+        thread::spawn(move || {
+            if let Some(out) = stdout {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut v) = lines_arc.lock() {
+                        if v.gen != my_gen { break; }
+                        if v.lines.len() > 240 { v.lines.drain(0..60); }
+                        v.lines.push(line);
+                    }
+                }
+            }
+            if let Ok(mut v) = lines_arc.lock() {
+                if v.gen == my_gen {
+                    v.active = false;
+                    v.lines.push("END\t".to_string());
+                }
+            }
+        });
+        g.child = Some(child);
+        g.stop_file = Some(stop_file);
+        g.active = true;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn voice_poll(st: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut g = st.voice.lock().map_err(|e| e.to_string())?;
+    Ok(std::mem::take(&mut g.lines))
+}
+
+/// 软停：只通知脚本结束采集，让引擎把最后一句识别完，不杀进程
+#[tauri::command]
+fn voice_finish(st: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let g = st.voice.lock().map_err(|e| e.to_string())?;
+    if let Some(p) = g.stop_file.as_ref() {
+        let _ = fs::write(p, b"stop");
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn voice_stop(st: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let mut g = st.voice.lock().map_err(|e| e.to_string())?;
+    kill_voice_child(&mut g);
+    Ok(true)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = fangcode_core::cli_set_key(&args) {
         std::process::exit(code);
     }
     tauri::Builder::default()
-        .manage(AppState { core: Mutex::new(None) })
+        .manage(AppState { core: Mutex::new(None), voice: Arc::new(Mutex::new(VoiceState::default())) })
         .invoke_handler(tauri::generate_handler![
             app_info, store_read, store_write,
             kv_get, kv_set,
@@ -528,8 +852,15 @@ fn main() {
             read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file,
             save_engine_file, list_engine_files, delete_engine_file,
             pick_folder, scan_workspace, write_workspace_file, write_workspace_binary, run_shell,
-            extract_builtin_skill
+            extract_builtin_skill,
+            set_fullscreen, is_fullscreen, quit_app,
+            git_graph, git_show, git_action, mcp_probe, mcp_call,
+            voice_start, voice_poll, voice_finish, voice_stop
         ])
+        .on_permission_request(|_, kind| match kind {
+            tauri::webview::PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow,
+            _ => tauri::webview::PermissionResponse::Default,
+        })
         .run(tauri::generate_context!())
         .expect("error while running FangCode");
 }

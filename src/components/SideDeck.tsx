@@ -4,6 +4,7 @@ import { useApp } from '../core/store';
 import { useWorkspace, readDragPayload, setDragPayload, type CanvasItem, type ViewerTab } from '../core/workspace';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
+import { ArtifactView } from './ArtifactView';
 import { FileChip, FileIconBadge, useLocalImage } from './FileChip';
 import { attachFromDragPayload } from '../core/attachments';
 import { readTextLocal, readImageLocal, statLocal, openExternal, revealPath, pickLocalFile, fileMeta, baseName, fmtBytes, extOfPath, IMAGE_EXT, TEXT_EXT, type LocalStat } from '../core/localfs';
@@ -66,6 +67,7 @@ function ViewerTabContent({ tab, reloadKey }: { tab: ViewerTab; reloadKey: numbe
   const [stat, setStat] = useState<LocalStat | null>(null);
   const vaultVer = useApp((s) => s.vaultFiles);
   const img = useLocalImage(tab.kind === 'image' ? tab.source : undefined, `${reloadKey}:${tab.source}`);
+  const art = useApp((s) => tab.kind === 'artifact' && tab.source.startsWith('artifact:') ? s.artifacts.find((a) => a.id === tab.source.slice(9)) : undefined);
 
   useEffect(() => {
     let alive = true;
@@ -79,6 +81,10 @@ function ViewerTabContent({ tab, reloadKey }: { tab: ViewerTab; reloadKey: numbe
     return () => { alive = false; };
   }, [tab.id, tab.source, tab.kind, reloadKey, vaultVer]);
 
+  if (tab.kind === 'artifact') {
+    if (!art) return <div className="v-empty"><Icon name="sparkles" size={22} /><p>成果已删除或不存在</p></div>;
+    return <ArtifactView artifact={art} />;
+  }
   if (tab.kind === 'url') {
     return (
       <div className="v-url">

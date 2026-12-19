@@ -3,6 +3,7 @@ import React, { useMemo, useState } from 'react';
 import { useApp } from '../core/store';
 import { computeChangeHeat, computeUsageHeat, heatColor } from '../core/introspection';
 import { Icon } from './Icon';
+import { DayHeatmap } from './DayHeatmap';
 
 export function HeatmapView({ compact = false }: { compact?: boolean }) {
   const [tab, setTab] = useState<'change' | 'usage'>('change');
@@ -10,7 +11,6 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
   const vault = useApp((s) => s.vaultFiles);
   const heat = useMemo(() => computeChangeHeat(), [audit, vault]);
   const usage = useMemo(() => computeUsageHeat(), [audit]);
-  const maxChange = Math.max(1, ...heat.flatMap((h) => h.buckets.map((b) => b.count)));
 
   const exportCsv = () => {
     let csv = '';
@@ -32,28 +32,17 @@ export function HeatmapView({ compact = false }: { compact?: boolean }) {
       </div>
       {tab === 'change' && (
         <>
-          <div className="faint" style={{ fontSize: 11 }}>文件 × 行区间（每格 20 行），颜色越深改动越多</div>
+          <DayHeatmap weeks={18} />
           {heat.length === 0 && <div className="empty"><Icon name="heatmap" size={26} /><div>还没有改动记录</div></div>}
-          <div className="heat-grid">
-            {heat.map((h) => {
-              const hot = h.buckets.some((b) => b.count >= 5);
-              return (
-                <div key={h.path}>
-                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 2 }}>
-                    <span className="heat-label" data-tip={h.path}>{h.file}</span>
-                    <span className="faint" style={{ fontSize: 11 }}>{h.total} 次{hot && <span className="tag warn" style={{ marginLeft: 6 }}>建议人工介入</span>}</span>
-                  </div>
-                  <div className="heat-row">
-                    {h.buckets.slice(0, compact ? 14 : 24).map((b, i) => (
-                      <div key={i} className="heat-cell" data-tip={`${h.path} · 第 ${b.from}–${b.to} 行 · 改动 ${b.count} 次`} style={{ background: heatColor(b.count, maxChange), minHeight: 14 }} />
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <div className="heat-legend">
-            <span>冷</span>{[0, 0.15, 0.35, 0.55, 0.75, 1].map((t, i) => <i key={i} style={{ background: heatColor(Math.round(t * maxChange) || 0, maxChange) }} />)}<span>热（主题色）</span>
+          {heat.length > 0 && <div className="section-label" style={{ marginTop: 2 }}>改动最多的文件</div>}
+          <div className="heat-files">
+            {heat.slice(0, compact ? 8 : 12).map((h) => (
+              <div className="heat-file" key={h.path} data-tip={h.path}>
+                <span className="heat-file-name">{h.file}</span>
+                <span className="heat-file-bar"><i style={{ width: `${Math.max(6, (h.total / Math.max(1, heat[0].total)) * 100)}%`, background: heatColor(h.total, heat[0].total) }} /></span>
+                <span className="heat-file-n">{h.total}</span>
+              </div>
+            ))}
           </div>
         </>
       )}

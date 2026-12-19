@@ -1,5 +1,5 @@
 // FangCode · 工具调用卡片（可折叠入参出参；apply_diff 渲染 Diff 块并支持逐块撤回）
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { ToolCall } from '../core/types';
 import { useApp } from '../core/store';
 import { Icon } from './Icon';
@@ -71,6 +71,14 @@ function DiffView({ call }: { call: ToolCall }) {
 
 export function ToolCard({ call }: { call: ToolCall }) {
   const [open, setOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const live = call.status === 'running';
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(t);
+  }, [live]);
   const artifacts = useApp((s) => s.artifacts);
   if (call.name === 'ask_user') return null;
   const statusCls = call.status === 'ok' ? 'ok' : call.status === 'error' ? 'error' : call.status === 'blocked' ? 'blocked' : call.status === 'running' ? 'running' : '';
@@ -78,7 +86,7 @@ export function ToolCard({ call }: { call: ToolCall }) {
   const isDiff = call.name === 'apply_diff';
   let parsedResult: any = null;
   try { parsedResult = JSON.parse(call.result ?? 'null'); } catch { /* 纯文本结果 */ }
-  const dur = call.startedAt && call.endedAt ? `${call.endedAt - call.startedAt}ms` : '';
+  const dur = call.startedAt && call.endedAt ? `${call.endedAt - call.startedAt}ms` : call.status === 'running' && call.startedAt ? `${((now - call.startedAt) / 1000).toFixed(1)}s` : '';
   const reason = call.status === 'blocked' && parsedResult ? `${parsedResult.reason} ${parsedResult.hint ?? ''}` : null;
   const imgArt = call.name === 'image_generate' && call.status === 'ok' && parsedResult?.artifactId
     ? artifacts.find((a) => a.id === parsedResult.artifactId) : null;

@@ -107,14 +107,17 @@ export function Icon({ name, size = 20, sw = 1.5, className, style }: { name: st
   );
 }
 
-/** 应用图标：折纸飞燕 —— 浅蓝笔锋双翼 + 深蓝中折线 + 淡蓝尾迹，无底板独立字形 */
+/** 应用图标：折纸纸飞机 —— 上翼 + 燕尾龙骨两折面，折痕靠 1.2px 留缝自然分开，无碎块无描边 */
 export function AppLogo({ size = 56, animated = false }: { size?: number; animated?: boolean }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="FangCode" className={animated ? 'logo-anim' : undefined}>
-      <path d="M5.5 27.5C20 16.5 40 10 58.5 7.5 50 12.5 36 18.5 22 24.8 15 27.8 10 29.5 5.5 27.5Z" fill="var(--signal, #4a98f0)" />
-      <path d="M58.5 7.5C54.5 21 48.5 39.5 40.5 57.5 41.2 46 43.6 33.5 46.2 22.5 48.3 14.8 52 9.8 58.5 7.5Z" fill="var(--signal, #4a98f0)" />
-      <path d="M58 9C47.5 14.2 36.5 23.6 27 37 39 26.6 48.8 18 58 9Z" fill="#1f5a9e" />
-      <path d="M9.2 40.4C13 42.4 16.2 44.8 19 47.8 15 45.9 11.2 44.4 7.6 43.4 8.1 42.4 8.6 41.4 9.2 40.4Z" fill="var(--signal, #4a98f0)" opacity="0.42" />
+    <svg width={size} height={size} viewBox="0.75 -1.5 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="FangCode" className={animated ? 'logo-anim' : undefined}>
+      {/* 上翼 */}
+      <path d="M58.9 7.1 6.2 26.5c-.62.23-.6 1.1.03 1.3l20.2 6.3L58.9 7.1Z" fill="var(--signal, #4a98f0)" />
+      {/* 上翼内侧折光：贴着折痕的一条极细高光 */}
+      <path d="M57.9 9.4 27.9 33.6" stroke="#ffffff" strokeOpacity="0.28" strokeWidth="1" strokeLinecap="round" />
+      {/* 下翼龙骨（同色 + 压暗一层，跟随主题色） */}
+      <path d="M59.3 8.5 27.4 35.2l4.6 18.3c.18.66 1.1.7 1.33.05L59.3 8.5Z" fill="var(--signal, #4a98f0)" />
+      <path d="M59.3 8.5 27.4 35.2l4.6 18.3c.18.66 1.1.7 1.33.05L59.3 8.5Z" fill="#0d2033" fillOpacity="0.22" />
     </svg>
   );
 }

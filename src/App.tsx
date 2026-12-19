@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useApp } from './core/store';
 import { stop } from './core/engine';
 import { AppLogo, Icon } from './components/Icon';
+import { SplashIntro, SPLASH_MS } from './components/SplashIntro';
 import { LeftPanel } from './components/LeftPanel';
 import { MainPanel } from './components/MainPanel';
 import { RightPanel } from './components/RightPanel';
@@ -16,6 +17,8 @@ import { useWorkspace } from './core/workspace';
 import { bootOpenCode } from './core/opencode';
 import { syncEnginesFromDisk } from './core/engines';
 import { openLocalFolderAsWorkspace } from './core/project';
+import { startScheduler } from './core/scheduler';
+import { applyFullscreen, closeFullscreenFlow, syncFullscreen } from './core/fullscreen';
 
 export { openLocalFolderAsWorkspace } from './core/project';
 
@@ -41,18 +44,6 @@ function applyTokens(t: ReturnType<typeof useApp.getState>['tokens'], dark = fal
   r.setProperty('--fs-12', `${12 * t.fontScale}px`); r.setProperty('--fs-13', `${13 * t.fontScale}px`); r.setProperty('--fs-14', `${14 * t.fontScale}px`); r.setProperty('--fs-16', `${16 * t.fontScale}px`); r.setProperty('--fs-20', `${20 * t.fontScale}px`); r.setProperty('--fs-26', `${26 * t.fontScale}px`);
   r.setProperty('--d-1', `${120 * t.motionMs}ms`); r.setProperty('--d-2', `${200 * t.motionMs}ms`); r.setProperty('--d-3', `${320 * t.motionMs}ms`); r.setProperty('--d-4', `${480 * t.motionMs}ms`);
   r.setProperty('--glass-blur', `blur(${t.glassBlur}px) saturate(1.1)`);
-}
-
-function Splash() {
-  return (
-    <div className="splash" data-ui="splash">
-      <div className="splash-inner">
-        <AppLogo size={56} animated />
-        <div className="splash-name">FangCode</div>
-        <div className="splash-sub">小方工作室 · AI Agent 运行时</div>
-      </div>
-    </div>
-  );
 }
 
 function TopBar() {
@@ -102,31 +93,54 @@ function TopBar() {
   );
 }
 
-const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'assets'; icon: string; label: string }[] = [
+const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'mcp' | 'git' | 'xiaofang' | 'studio' | 'a2a' | 'tools'; icon: string; label: string }[] = [
+  { id: 'xiaofang', icon: 'circle-dot', label: '小方' },
   { id: 'sessions', icon: 'chat', label: '会话' },
+  { id: 'studio', icon: 'palette', label: '创作工作台' },
+  { id: 'a2a', icon: 'globe', label: 'A2A 协作' },
+  { id: 'tools', icon: 'shield', label: '工具所有权' },
+  { id: 'git', icon: 'git-branch', label: 'Git 树' },
+  { id: 'mcp', icon: 'terminal2', label: 'MCP' },
   { id: 'models', icon: 'model', label: '模型' },
   { id: 'engines', icon: 'sparkles', label: '引擎' },
   { id: 'skills', icon: 'skills', label: '技能' },
   { id: 'agents', icon: 'agents', label: '集群' },
   { id: 'heatmap', icon: 'heatmap', label: '热力图' },
   { id: 'glossary', icon: 'glossary', label: '术语库' },
-  { id: 'assets', icon: 'assets', label: 'AI 人格' },
 ];
 
 function Rail() {
   const panel = useApp((s) => s.activePanel);
   const layout = useApp((s) => s.layout);
+  const xfOpen = useApp((s) => s.xiaofangOpen);
   const leftOnRight = layout.leftOnRight;
   return (
     <nav className="rail" data-ui="rail" aria-label="主导航">
       <button className="rail-new" data-ui="new-session" data-tip="新建任务（Ctrl+N）" aria-label="新建任务" onClick={() => { useApp.getState().newSession(); useApp.getState().setPanel('sessions'); useApp.getState().setLayout({ leftVisible: true }); window.setTimeout(() => window.dispatchEvent(new Event('fc:composer-focus')), 60); }}><Icon name="plus" size={18} sw={2.2} /></button>
       {!leftOnRight && RAIL_ITEMS.map((it) => (
-        <button key={it.id} className={`rail-btn ${panel === it.id && layout.leftVisible ? 'active' : ''}`} data-tip={it.label} aria-label={it.label}
-          onClick={() => { if (panel === it.id && layout.leftVisible) useApp.getState().setLayout({ leftVisible: false }); else { useApp.getState().setPanel(it.id); useApp.getState().setLayout({ leftVisible: true }); } }}>
+        <button key={it.id} className={`rail-btn ${it.id === 'xiaofang' ? (xfOpen ? 'active' : '') : (panel === it.id && layout.leftVisible && !xfOpen ? 'active' : '')}`} data-tip={it.label} aria-label={it.label}
+          onClick={() => {
+            const st = useApp.getState();
+            if (it.id === 'xiaofang') {
+              // 再点一次当前已展开的小方就退出小方页
+              st.setXiaofangOpen(!st.xiaofangOpen);
+              return;
+            }
+            const same = !st.xiaofangOpen && st.activePanel === it.id && st.layout.leftVisible;
+            st.setXiaofangOpen(false);
+            if (same) st.setLayout({ leftVisible: false });
+            else { st.setPanel(it.id); st.setLayout({ leftVisible: true }); }
+          }}>
           <span className="rail-ind" /><Icon name={it.icon} size={18} />
         </button>
       ))}
-      <button className={`rail-btn ${panel === 'settings' && layout.leftVisible ? 'active' : ''}`} data-tip="设置" aria-label="设置" onClick={() => { useApp.getState().setPanel('settings'); useApp.getState().setLayout({ leftVisible: true }); }}><span className="rail-ind" /><Icon name="settings" size={18} /></button>
+      <button className={`rail-btn ${panel === 'settings' && layout.leftVisible && !xfOpen ? 'active' : ''}`} data-tip={panel === 'settings' && layout.leftVisible && !xfOpen ? '收起设置' : '设置'} aria-label="设置" onClick={() => {
+        const st = useApp.getState();
+        const same = !st.xiaofangOpen && st.activePanel === 'settings' && st.layout.leftVisible;
+        st.setXiaofangOpen(false);
+        if (same) st.setLayout({ leftVisible: false });
+        else { st.setPanel('settings'); st.setLayout({ leftVisible: true }); }
+      }}><span className="rail-ind" /><Icon name="settings" size={18} /></button>
     </nav>
   );
 }
@@ -139,6 +153,8 @@ function Resizer({ side, onDrag }: { side: 'left' | 'right'; onDrag: (w: number)
     const cur = useApp.getState();
     start.current = { x: e.clientX, w: side === 'left' ? cur.layout.leftWidth : cur.layout.rightWidth };
     setDragging(true);
+    // 拖拽调整宽度时关掉面板宽度过渡，避免跟手迟滞
+    document.body.classList.add('fc-resizing');
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   };
   const onMove = (e: React.PointerEvent) => {
@@ -149,7 +165,7 @@ function Resizer({ side, onDrag }: { side: 'left' | 'right'; onDrag: (w: number)
     if (side === 'left') w = Math.max(170, Math.min(480, w)); else w = Math.max(220, Math.min(560, w));
     onDrag(Math.round(w));
   };
-  const onUp = () => { start.current = null; setDragging(false); };
+  const onUp = () => { start.current = null; setDragging(false); document.body.classList.remove('fc-resizing'); };
   void s;
   return <div className={`resizer ${dragging ? 'dragging' : ''}`} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} data-ui={`resizer-${side}`} title="拖拽调整宽度（AI 也能改）" />;
 }
@@ -160,6 +176,7 @@ function StatusBar() {
   const sessions = useApp((s) => s.sessions);
   const activeId = useApp((s) => s.activeSessionId);
   const running = useApp((s) => s.runningSessionId !== null);
+  const queued = useApp((s) => s.queue.filter((q) => q.status === 'queued').length);
   const sess = sessions.find((x) => x.id === activeId);
   const tokens = sess?.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) ?? 0;
   const stale = catalogStaleDays();
@@ -168,6 +185,7 @@ function StatusBar() {
       <span className="status-item"><span className={`status-dot ${running ? '' : 'idle'}`} /><b>{model}</b></span>
       <span className="sep" />
       <span className="status-item">token <b>{tokens.toLocaleString('zh-CN')}</b></span>
+      {queued > 0 && <><span className="sep" /><span className="status-item" data-ui="status-queue">队列 <b>{queued}</b></span></>}
       <span className="sep" />
       <span className="status-item" data-ui="status-balance">余额 <b>{balance.state === 'ok' ? balance.amount : balance.state === 'loading' ? '读取中…' : balance.state === 'error' ? '读取失败' : '不可读'}</b></span>
       <span className="grow" />
@@ -181,6 +199,7 @@ export default function App() {
   const layout = useApp((s) => s.layout);
   const settings = useApp((s) => s.settings);
   const [booted, setBooted] = useState(false);
+  const [showSplash, setShowSplash] = useState(true);
   const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   const themeMode = settings.themeMode ?? 'light';
   const resolvedTheme: 'light' | 'dark' = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode === 'dark' ? 'dark' : 'light';
@@ -207,13 +226,27 @@ export default function App() {
       }
       if (String(useApp.getState().tokens.signal).toLowerCase() === '#3f7d8c') useApp.getState().setTokens({ signal: '#4a98f0' });
     } catch { /* ignore */ }
-    const t1 = window.setTimeout(() => { setBooted(true); useApp.setState({ booted: true }); }, 860);
+    const motion = useApp.getState().settings.motionLevel;
+    // 启动全屏：开启后开场动画直接以全屏（F11 状态）播放，进入主界面后保持全屏
+    if (useApp.getState().settings.fullscreenLaunch) void applyFullscreen(true);
+    const onFsSync = () => { void syncFullscreen(); };
+    window.addEventListener('focus', onFsSync);
+    document.addEventListener('fullscreenchange', onFsSync);
+    const bootAt = motion === 'off' ? 260 : motion === 'lite' ? 760 : SPLASH_MS - 320;
+    const goneAt = motion === 'off' ? 280 : motion === 'lite' ? 800 : SPLASH_MS;
+    const t1 = window.setTimeout(() => { setBooted(true); useApp.setState({ booted: true }); }, bootAt);
+    const t2 = window.setTimeout(() => setShowSplash(false), goneAt);
     void refreshBalance();
     bootCatalog();
     bootOpenCode();
     void syncEnginesFromDisk();
     void bootNative().then(() => refreshBalance());
-    return () => window.clearTimeout(t1);
+    const stopScheduler = startScheduler();
+    return () => {
+      window.removeEventListener('focus', onFsSync);
+      document.removeEventListener('fullscreenchange', onFsSync);
+      window.clearTimeout(t1); window.clearTimeout(t2); stopScheduler();
+    };
   }, []);
 
   useEffect(() => {
@@ -240,31 +273,31 @@ export default function App() {
   const setLeftW = useCallback((w: number) => useApp.getState().setLayout({ leftWidth: w }), []);
   const setRightW = useCallback((w: number) => useApp.getState().setLayout({ rightWidth: w }), []);
 
-  const leftEl = layout.leftVisible ? (
-    <React.Fragment key="left">
-      <aside className="panel panel-left" style={{ width: layout.leftWidth }} data-ui="left-panel"><LeftPanel /></aside>
-      <Resizer side="left" onDrag={setLeftW} />
-    </React.Fragment>
-  ) : null;
-  const rightEl = layout.rightVisible ? (
-    <React.Fragment key="right">
-      <Resizer side="right" onDrag={setRightW} />
-      <aside className="panel panel-right" style={{ width: layout.rightWidth }} data-ui="right-panel"><RightPanel /></aside>
-    </React.Fragment>
-  ) : null;
+  const fsOn = useApp((s) => s.fsOn);
+  const leftEl = (
+    <aside className={`panel panel-left ${layout.leftVisible ? '' : 'collapsed'}${fsOn ? ' fs-on' : ''}`} style={{ width: layout.leftVisible ? layout.leftWidth : 0 }} data-ui="left-panel" aria-hidden={!layout.leftVisible}><LeftPanel /></aside>
+  );
+  const rightEl = (
+    <aside className={`panel panel-right ${layout.rightVisible ? '' : 'collapsed'}`} style={{ width: layout.rightVisible ? layout.rightWidth : 0 }} data-ui="right-panel" aria-hidden={!layout.rightVisible}><RightPanel /></aside>
+  );
 
   const order: ('left' | 'main' | 'right')[] = layout.leftOnRight ? ['main', 'left', 'right'] : ['left', 'main', 'right'];
 
   return (
-    <div className="app" data-motion={settings.motionLevel} data-ui="root">
-      {!booted && <Splash />}
+    <div className={`app${booted ? '' : ' is-booting'}${fsOn && !layout.leftVisible ? ' fs-float' : ''}`} data-motion={settings.motionLevel} data-ui="root">
+      {showSplash && <SplashIntro dark={resolvedTheme === 'dark'} />}
       <TopBar />
+      {fsOn && !layout.leftVisible && (
+        <div className="fs-close-fab" data-ui="fullscreen-bar-float">
+          <button className="fs-close-btn" data-ui="fullscreen-close" data-tip="关闭软件" aria-label="关闭软件" onClick={closeFullscreenFlow}><Icon name="x" size={15} sw={2.2} /></button>
+        </div>
+      )}
       <div className="shell">
         {layout.railVisible && <Rail />}
         <div className="body">
-          {order.filter((k) => layout.panelOrder.includes(k) || true).map((k) => {
-            if (k === 'left') return leftEl;
-            if (k === 'right') return layout.rightVisible ? rightEl : null;
+          {order.map((k) => {
+            if (k === 'left') return <React.Fragment key="left">{leftEl}{layout.leftVisible && <Resizer side="left" onDrag={setLeftW} />}</React.Fragment>;
+            if (k === 'right') return <React.Fragment key="right">{layout.rightVisible && <Resizer side="right" onDrag={setRightW} />}{rightEl}</React.Fragment>;
             return <MainPanel key="main" />;
           })}
           <SideDeck />

@@ -2,7 +2,7 @@
 import { create } from 'zustand';
 import type {
   AgentMember, AskRecord, Attachment, AuditEntry, ImageModelConfig, LayoutState, Message, ProviderConfig,
-  QueueTask, SelfModSnapshot, Session, Settings, TokenSet, ToolRecord,
+  QueueTask, ScheduledTask, SelfModSnapshot, Session, Settings, TokenSet, ToolRecord,
 } from './types';
 import { PROVIDER_PRESETS, CATALOG_SNAPSHOT_DATE } from './catalog';
 import { nativeMirrorSave } from './native';
@@ -15,7 +15,7 @@ export const DEFAULT_TOKENS: TokenSet = {
 };
 
 export const DEFAULT_LAYOUT: LayoutState = {
-  leftVisible: true, rightVisible: false, leftWidth: 240, rightWidth: 280,
+  leftVisible: true, rightVisible: false, leftWidth: 280, rightWidth: 300,
   leftOnRight: false, railVisible: true, statusBarVisible: true,
   panelOrder: ['left', 'main', 'right'],
 };
@@ -26,7 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
   toolTimeout: 15000, retryMax: 2, concurrency: 1, streamFps: 60,
   logLevel: 'info', introspectLevel: 'propose', selfModPermission: 'propose',
   thinkingTier: 'standard', thinkingTokenLimit: 2000, thinkingTimeLimitSec: 60, autoTier: true,
-  thinkingVariant: 'codex', motionLevel: 'full',
+  thinkingVariant: 'claude', motionLevel: 'full', fullscreenLaunch: false,
   subAgentMaxAlive: 3, subAgentMaxTotal: 12, subAgentDepth: 1, subAgentBudgetPct: 25,
   multiRunN: 2, clusterMax: 500, clusterActivePerTurn: 12, clusterCrossVendor: 'ask',
   engineEnabled: true,
@@ -41,7 +41,10 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export interface ToastItem { id: string; msg: string; type: 'info' | 'ok' | 'warn' | 'error'; out?: boolean }
 
-export interface ArtifactItem { id: string; kind: string; title: string; ts: number; content?: string; pinned?: boolean; sessionId?: string }
+export interface ArtifactItem { id: string; kind: string; title: string; ts: number; content?: string; pinned?: boolean; sessionId?: string; mime?: string }
+export interface ToolPref { enabled: boolean; approval: 'inherit' | 'allow' | 'ask' }
+export interface A2ATaskView { id: string; from: string; to: string; state: 'submitted' | 'working' | 'completed' | 'failed' | 'canceled'; skill?: string; prompt: string; result?: string; error?: string; createdAt: number; updatedAt: number; tokens?: number }
+export interface A2AMessageView { id: string; from: string; to: string; role: 'user' | 'agent'; parts: { type: 'text'; text: string }[]; taskId?: string; ts: number }
 
 export interface FreeState { state: 'idle' | 'loading' | 'ok' | 'error'; message?: string; fetchedAt?: number }
 
@@ -84,6 +87,7 @@ export interface AppState {
   skillProject: Record<string, Record<string, 'on' | 'off'>>;
   skillSession: Record<string, Record<string, 'on' | 'off'>>;
   queue: QueueTask[];
+  schedules: ScheduledTask[];
   audit: AuditEntry[];
   snapshots: SelfModSnapshot[];
   toolRecords: ToolRecord[];
@@ -93,15 +97,30 @@ export interface AppState {
   subAgents: SubAgentView[];
   attachments: Attachment[];
   runningSessionId: string | null;
-  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets';
+  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets' | 'mcp' | 'git' | 'xiaofang' | 'a2a' | 'tools' | 'studio';
+  /** 主区当前是否展示「小方」总 Agent 对话（小方是对话，不是侧边栏面板） */
+  xiaofangOpen: boolean;
+  setXiaofangOpen: (v: boolean) => void;
   rightTab: 'introspect' | 'selfmod' | 'audit' | 'artifacts';
   artifacts: ArtifactItem[];
+  toolPrefs: Record<string, ToolPref>;
+  setToolPref: (name: string, patch: Partial<ToolPref>) => void;
+  resetToolPrefs: () => void;
+  a2aTasks: A2ATaskView[];
+  a2aMessages: A2AMessageView[];
+  pushA2ATask: (t: A2ATaskView) => void;
+  updateA2ATask: (id: string, patch: Partial<A2ATaskView>) => void;
+  clearA2ATasks: () => void;
+  pushA2AMessage: (m: A2AMessageView) => void;
   toasts: ToastItem[];
   commandOpen: boolean;
   balance: BalanceState;
   selfModPending: SelfModSnapshot | null;
-  confirmDialog: { title: string; body: string; onOk: () => void; onCancel?: () => void } | null;
+  confirmDialog: { title: string; body: string; onOk: () => void; onCancel?: () => void; okLabel?: string; cancelLabel?: string; tone?: 'danger'; sticky?: boolean } | null;
   rolePreview: { open: boolean } | null;
+  /** 当前是否处于全屏（F11）状态；不持久化，仅反映窗口实时状态 */
+  fsOn: boolean;
+  setFsOn: (v: boolean) => void;
 
   setPanel: (p: AppState['activePanel']) => void;
   setRightTab: (t: AppState['rightTab']) => void;
@@ -135,8 +154,11 @@ export interface AppState {
   updateSubAgent: (id: string, patch: Partial<SubAgentView>) => void;
   clearSubAgents: () => void;
   setAgents: (a: AgentMember[]) => void;
-  enqueue: (content: string, model: string) => void;
+  enqueue: (content: string, model: string, sessionId?: string) => void;
   updateQueue: (id: string, patch: Partial<QueueTask>) => void;
+  addSchedule: (t: ScheduledTask) => void;
+  updateSchedule: (id: string, patch: Partial<ScheduledTask>) => void;
+  removeSchedule: (id: string) => void;
   patchSelfMod: (s: SelfModSnapshot) => void;
   setState: (p: Partial<AppState>) => void;
 }
@@ -220,6 +242,8 @@ export const useApp = create<AppState>((set, get) => ({
     clusterMax: saved.settings?.clusterMax && saved.settings.clusterMax > 16 ? Math.min(500, saved.settings.clusterMax) : 500,
     clusterCrossVendor: saved.settings?.clusterCrossVendor === 'allow-all' ? 'allow-all' : 'ask',
     accessPermission: (['readonly', 'ask', 'full'] as string[]).includes(saved.settings?.accessPermission as string) ? (saved.settings!.accessPermission as 'readonly' | 'ask' | 'full') : 'ask',
+    // 旧默认思考动画 codex 升级为 Claude Code 桌面端同款（用户主动选过的其它变体保留）
+    thinkingVariant: (!saved.settings?.thinkingVariant || saved.settings.thinkingVariant === 'codex') ? 'claude' : saved.settings.thinkingVariant,
   },
   providers: saved.providers?.length ? saved.providers : defaultProviders(),
   activeProviderId: saved.activeProviderId ?? 'mock',
@@ -237,8 +261,9 @@ export const useApp = create<AppState>((set, get) => ({
   skillGlobal: saved.skillGlobal ?? {},
   skillProject: saved.skillProject ?? {},
   skillSession: saved.skillSession ?? {},
-  queue: saved.queue ?? [],
-  audit: saved.audit ?? [],
+  queue: (saved.queue ?? []).filter((q: QueueTask) => q.status === 'queued' || q.status === 'running').map((q: QueueTask) => q.status === 'running' ? { ...q, status: 'queued' as const } : q),
+  schedules: saved.schedules ?? [],
+  audit: Array.isArray(saved.audit) ? saved.audit : [],
   snapshots: saved.snapshots ?? [],
   toolRecords: saved.toolRecords ?? [],
   asks: saved.asks ?? [],
@@ -255,15 +280,28 @@ export const useApp = create<AppState>((set, get) => ({
   activePanel: 'sessions',
   rightTab: 'introspect',
   artifacts: saved.artifacts ?? [],
+  toolPrefs: saved.toolPrefs ?? {},
+  a2aTasks: saved.a2aTasks ?? [],
+  a2aMessages: saved.a2aMessages ?? [],
   toasts: [],
   commandOpen: false,
   balance: { state: 'idle' },
   selfModPending: null,
   confirmDialog: null,
   rolePreview: null,
+  fsOn: false,
+  setFsOn: (v) => set({ fsOn: v }),
 
   setPanel: (p) => set({ activePanel: p }),
+  xiaofangOpen: false,
+  setXiaofangOpen: (v) => set({ xiaofangOpen: v }),
   setRightTab: (t) => set({ rightTab: t }),
+  setToolPref: (name, patch) => set((s) => { const cur = s.toolPrefs[name] ?? { enabled: true, approval: 'inherit' as const }; return { toolPrefs: { ...s.toolPrefs, [name]: { ...cur, ...patch } } }; }),
+  resetToolPrefs: () => set({ toolPrefs: {} }),
+  pushA2ATask: (t) => set((s) => ({ a2aTasks: [t, ...s.a2aTasks].slice(0, 200) })),
+  updateA2ATask: (id, patch) => set((s) => ({ a2aTasks: s.a2aTasks.map((t) => t.id === id ? { ...t, ...patch, updatedAt: Date.now() } : t) })),
+  clearA2ATasks: () => set({ a2aTasks: [], a2aMessages: [] }),
+  pushA2AMessage: (m) => set((s) => ({ a2aMessages: [...s.a2aMessages, m].slice(-400) })),
   setLayout: (p) => set((s) => ({ layout: { ...s.layout, ...p } })),
   setTokens: (p) => set((s) => ({ tokens: { ...s.tokens, ...p } })),
   setSettings: (p) => set((s) => ({ settings: { ...s.settings, ...p } })),
@@ -279,7 +317,7 @@ export const useApp = create<AppState>((set, get) => ({
     const id = nowId();
     set((s) => ({
       sessions: [{ id, title, project: s.project, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }, ...s.sessions],
-      activeSessionId: id, activePanel: 'sessions',
+      activeSessionId: id, activePanel: 'sessions', xiaofangOpen: false,
     }));
     return id;
   },
@@ -287,7 +325,7 @@ export const useApp = create<AppState>((set, get) => ({
     const next = s.sessions.find((x) => x.id === id);
     if (!next) return { activeSessionId: id, activePanel: 'sessions' };
     const projectChanged = next.project !== s.project;
-    return { activeSessionId: id, activePanel: 'sessions', project: next.project, workspaceRoot: projectChanged ? '' : s.workspaceRoot };
+    return { activeSessionId: id, activePanel: 'sessions', xiaofangOpen: false, project: next.project, workspaceRoot: projectChanged ? '' : s.workspaceRoot };
   }),
   togglePinSession: (id) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, pinned: !x.pinned } : x) })),
   renameSession: (id, title) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, title } : x) })),
@@ -344,8 +382,11 @@ export const useApp = create<AppState>((set, get) => ({
   updateSubAgent: (id, patch) => set((s) => ({ subAgents: s.subAgents.map((a) => a.id === id ? { ...a, ...patch } : a) })),
   clearSubAgents: () => set({ subAgents: [] }),
   setAgents: (a) => set({ agents: a }),
-  enqueue: (content, model) => set((s) => ({ queue: [...s.queue, { id: uid('q_'), content, model, status: 'queued', createdAt: Date.now() }] })),
+  enqueue: (content, model, sessionId) => set((s) => ({ queue: [...s.queue, { id: uid('q_'), content, model, sessionId: sessionId ?? s.activeSessionId, status: 'queued', createdAt: Date.now() }] })),
   updateQueue: (id, patch) => set((s) => ({ queue: s.queue.map((q) => q.id === id ? { ...q, ...patch } : q) })),
+  addSchedule: (t) => set((s) => ({ schedules: [...s.schedules, t] })),
+  updateSchedule: (id, patch) => set((s) => ({ schedules: s.schedules.map((x) => x.id === id ? { ...x, ...patch } : x) })),
+  removeSchedule: (id) => set((s) => ({ schedules: s.schedules.filter((x) => x.id !== id) })),
   patchSelfMod: (sm) => set((s) => ({ snapshots: s.snapshots.map((x) => x.id === sm.id ? sm : x), selfModPending: s.selfModPending?.id === sm.id ? null : s.selfModPending })),
   setState: (p) => set(p as AppState),
 }));
@@ -364,8 +405,8 @@ useApp.subscribe((s) => {
         freeModels: s.freeModels, catalogSnapshotAt: s.catalogSnapshotAt,
         sessions: s.sessions, activeSessionId: s.activeSessionId, project: s.project, workspaceRoot: s.workspaceRoot, vaultFiles: s.vaultFiles,
         skillGlobal: s.skillGlobal, skillProject: s.skillProject, skillSession: s.skillSession,
-        queue: s.queue, audit: s.audit.slice(-800), snapshots: s.snapshots, toolRecords: s.toolRecords.slice(-300),
-        asks: s.asks.slice(-100), agents: s.agents, artifacts: s.artifacts,
+        queue: s.queue, schedules: s.schedules, audit: s.audit.slice(-800), snapshots: s.snapshots, toolRecords: s.toolRecords.slice(-300),
+        asks: s.asks.slice(-100), agents: s.agents, artifacts: s.artifacts, toolPrefs: s.toolPrefs, a2aTasks: s.a2aTasks.slice(0, 120), a2aMessages: s.a2aMessages.slice(-200),
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
       nativeMirrorSave(data);

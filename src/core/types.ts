@@ -29,6 +29,10 @@ export interface Message {
   thinking?: ThinkingState;
   toolCalls?: ToolCall[];
   createdAt: number;
+  /** 本条回复全部完成的时间戳（毫秒） */
+  completedAt?: number;
+  /** 本轮从开始到完成的耗时（毫秒） */
+  durationMs?: number;
   model?: string;
   providerId?: string;
   tokens?: { in: number; out: number };
@@ -40,6 +44,8 @@ export interface Message {
   /** 本条回复命中的引擎 */
   engines?: { id: string; name: string }[];
 }
+
+export interface AgentTodo { id: string; text: string; status: 'pending' | 'in_progress' | 'done'; }
 
 export interface Session {
   id: string;
@@ -53,6 +59,13 @@ export interface Session {
   projectOverride?: string;
   sessionOverride?: string;
   usage?: { tokensIn: number; tokensOut: number; cost: number };
+  /** 上下文压缩：已归并进摘要的消息数 / 摘要内容 / 时间 */
+  contextSummary?: string;
+  contextCompactedCount?: number;
+  contextCompactedAt?: number;
+  contextCompactedTokens?: number;
+  /** Agent 任务清单（todo_write 维护） */
+  todos?: AgentTodo[];
 }
 
 export type ProviderKind = 'openai' | 'anthropic' | 'ollama' | 'mock';
@@ -174,8 +187,10 @@ export interface Settings {
   thinkingTokenLimit: number;
   thinkingTimeLimitSec: number;
   autoTier: boolean;
-  thinkingVariant: 'codex' | 'star' | 'dots' | 'wave' | 'breath' | 'ring';
+  thinkingVariant: 'claude' | 'codex' | 'star' | 'dots' | 'wave' | 'breath' | 'ring';
   motionLevel: 'full' | 'lite' | 'off';
+  /** 启动即进入全屏（F11 状态）：全屏播放开场动画并保持全屏，左侧栏出现 × 关闭软件 */
+  fullscreenLaunch?: boolean;
   subAgentMaxAlive: number;
   subAgentMaxTotal: number;
   subAgentDepth: number;
@@ -213,6 +228,23 @@ export interface QueueTask {
   startedAt?: number;
   endedAt?: number;
   error?: string;
+  /** 这条排队消息属于哪个会话；缺省表示当前会话 */
+  sessionId?: string;
+}
+
+/** Agent 自建的定时任务（本地持久化，应用运行时到点触发） */
+export interface ScheduledTask {
+  id: string;
+  title: string;
+  prompt: string;
+  sessionId: string;
+  dueAt: number;
+  repeat: 'none' | 'hourly' | 'daily' | 'weekly' | 'weekday';
+  enabled: boolean;
+  runs: number;
+  createdAt: number;
+  lastRunAt?: number;
+  createdBy?: string;
 }
 
 export interface AskOption { label: string; desc: string; }

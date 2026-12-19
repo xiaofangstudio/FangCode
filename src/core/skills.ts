@@ -3,6 +3,7 @@ import type { SkillDef } from './types';
 import danceSkillRaw from '../../assets/skills/dance/SKILL.md?raw';
 import soundSkillRaw from '../../assets/skills/sound/SKILL.md?raw';
 import liveSkillRaw from '../../assets/skills/live/SKILL.md?raw';
+import spotlightSkillRaw from '../../assets/skills/spotlight/SKILL.md?raw';
 
 const stripSkillFrontmatter = (md: string) => md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
 
@@ -32,13 +33,29 @@ const LIVE_INJECT = `${stripSkillFrontmatter(liveSkillRaw)}
 5. 标准流程：prepare.py → 写 shot/plan.json → gen_layers.py shot --dry-run --json 取任务清单 → 逐层用 image_generate 写入 shot/layers/raw/<name>.png → align.py → 编辑 scene.json → render.py。也可以让 Python 直连：设置 IMAGE_API_PROTOCOL / IMAGE_API_BASE_URL / IMAGE_API_KEY / IMAGE_API_MODEL 后运行 gen_layers.py shot。
 6. 默认输出 shot/out/live.mp4（约 2 秒、30fps、H.264），只有明确要求循环时才 loop；不要调用未随包提供的 make_live.py / Apple Live Photo。`;
 
+const SPOTLIGHT_INJECT = `${stripSkillFrontmatter(spotlightSkillRaw)}
+
+【FangCode 内置运行说明 · 必须遵守】
+1. 这是已内置的 vibe-motion/skills 合集里的 light-spotlight-render（ID 为 spotlight）：纯 Python 标准库生成单文件 HTML 聚光灯扫字动画，无需 pip install、离线可用。
+2. 可用 skill_resource 读取文本：{"skill":"spotlight","path":"scripts/render_light_spotlight.py"} 或 assets/light_spotlight_template.html、SKILL.md。
+3. 运行前先 skill_extract：{"skill":"spotlight"}，释放到当前项目 .fangcode/skills/spotlight/；未选择项目时先提示用户点「选择项目」。
+4. 在项目根目录运行：python .fangcode/skills/spotlight/scripts/render_light_spotlight.py --label-text "文字" --output "out/spotlight.html"（macOS/Linux 用 python3）；按需加 --mask-color/--text-color/--background-color/--swing-angle-degrees/--swing-cycle-seconds/--lamp-scale/--glow-opacity。
+5. 脚本输出 Output: <绝对路径>；返回该绝对路径并提示用浏览器打开预览。不要改写脚本或模板占位符，直接传参数重跑。`;
+
 export const SKILLS: SkillDef[] = [
   {
-    id: 'live', name: 'Live · 图片动效（透明底生图 API）', category: 'motion',
-    desc: '内置改造版 vibe-motion/live：把一张静态图拆成背景板、透明底主体与深度图，用代码渲染 2.5D 运镜/局部动效 MP4。生图由 LLM 自写 prompt 调 image_generate（任意透明底 API），不再依赖 agy / Nano Banana 3；自带 prepare/gen_layers/align/render/check_image 脚本与 4 份参考。',
+    id: 'live', name: 'Live · 图片动效', category: 'motion',
+    desc: '内置改造版 vibe-motion/live：把静态图拆成背景板、透明底主体与深度图，用代码渲染 2.5D 运镜/局部动效 MP4。生图由 LLM 自写 prompt 调 image_generate（任意透明底 API），不依赖 agy / Nano Banana 3；自带 prepare、gen_layers、align、render、check_image 脚本与 4 份参考。',
     positions: ['inject'], tokenCost: 2600, conflicts: [], defaultOn: false, builtin: true,
     triggers: ['live', '图片动效', '图片动起来', '照片动起来', '让图动', '让图片', '让照片', '动效图', '透明底', '生图', '生成图片', '画一张', '画个', '2.5d', '视差运镜'],
     inject: LIVE_INJECT,
+  },
+  {
+    id: 'spotlight', name: 'Spotlight · 聚光灯扫字动画', category: 'motion',
+    desc: '内置 vibe-motion/skills 的 light-spotlight-render：生成可摆动的聚光灯扫过文字/Logo 的单文件 HTML 动画，可调摆角、周期、灯体缩放、辉光与配色，支持透明背景；纯 Python 标准库离线可用。',
+    positions: ['inject'], tokenCost: 620, conflicts: [], defaultOn: false, builtin: true,
+    triggers: ['spotlight', '聚光灯', '扫字', '扫光文字', '发光文字', '文字揭示', '文字动画', 'logo 揭示', '标题动画', '聚光灯扫字'],
+    inject: SPOTLIGHT_INJECT,
   },
   {
     id: 'dance', name: 'Dance · 让代码跟着音乐跳舞', category: 'motion',

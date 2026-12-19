@@ -1,7 +1,10 @@
 // FangCode · 主区：会话流、思考状态、工具卡片、提问卡片、输入区
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp, uid } from '../core/store';
-import { sendMessage, stop, isRunning, resolveSkills, regenerate, rewindForEdit } from '../core/engine';
+import { sendMessage, stop, isRunning, resolveSkills, regenerate, deleteTurn, deleteMessage, rewindTo, insertQueueNow, sendWithInterrupt } from '../core/engine';
+import { DotField } from './DotField';
+import { DayHeatmap } from './DayHeatmap';
+import { fmtDue } from '../core/scheduler';
 import { SKILLS, SKILL_MAP } from '../core/skills';
 import { SNAPSHOT_MODELS, allCatalogModels, detectVendor, VENDORS } from '../core/catalog';
 import { PERSONA_PACKS, neutralAvatarSvg } from '../core/persona';
@@ -18,6 +21,10 @@ import { ThinkingLive, ThinkingDone, VARIANT_LABELS } from './Thinking';
 import { ToolCard } from './ToolCard';
 import { AskCard } from './AskCard';
 import { appConfirm } from './Dialogs';
+import { XiaofangPanel } from './XiaofangPanel';
+import { compactSessionMessages, effectiveContextTokens, sessionContextBudget } from '../core/context';
+import { startBestVoice, type VoiceStop } from '../core/voice';
+import { advanceDictationAnchor, anchorFromTextarea, composeDictation, joinSpoken, type CaretRange, type DictationAnchor } from '../core/dictation';
 
 const SUGGESTIONS = ['把主按钮颜色改一下', '把右栏收起来', '看热力图', '帮我选一个风格', '审查一下代码', '跑一下测试'];
 
@@ -89,7 +96,7 @@ export function LLMHeader({ mode = 'inline' }: { mode?: 'dock' | 'inline' | 'eff
         <button className={`cx-pill model-pill ${open ? 'open' : ''}`} onClick={toggleOpen} data-tip={`切换模型 · 当前 ${activeModelLabel}`} data-ui="model-switch">
           <Icon name="model" size={13} />
           <span className="model-pill-name">{activeModelLabel}</span>
-          <Icon name="chevron-down" size={12} />
+          <Icon name="chevron-down" size={12} className="cx-caret" />
         </button>
       ) : (
         <button className="btn small" onClick={toggleOpen} data-tip="切换模型（会话保留）" data-ui="model-switch">
@@ -290,8 +297,20 @@ function UltraHeat({ active }: { active: boolean }) {
 export function Composer() {
   const [text, setText] = useState('');
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const histRef = useRef<{ idx: number; draft: string }>({ idx: -1, draft: '' });
+  const sentHistory = () => {
+    const st = useApp.getState();
+    const sess = st.sessions.find((x) => x.id === st.activeSessionId);
+    if (!sess) return [];
+    return sess.messages.filter((m) => m.role === 'user' && m.content && m.content.trim()).map((m) => m.content);
+  };
   const running = useApp((s) => s.runningSessionId !== null);
   const attachments = useApp((s) => s.attachments);
+  const queue = useApp((s) => s.queue);
+  const schedules = useApp((s) => s.schedules);
+  const activeSessionId = useApp((s) => s.activeSessionId);
+  const queued = queue.filter((q) => q.status === 'queued' && (q.sessionId ?? activeSessionId) === activeSessionId);
+  const mySchedules = schedules.filter((t) => t.enabled && (!t.sessionId || t.sessionId === activeSessionId));
   const settings = useApp((s) => s.settings);
   const skills = useApp((s) => s.skillGlobal);
   const skillProject = useApp((s) => s.skillProject[s.project]);
@@ -303,11 +322,24 @@ export function Composer() {
   const workspaceRoot = useApp((s) => s.workspaceRoot);
   const projectName = useApp((s) => s.project);
   const accessPermission = useApp((s) => s.settings.accessPermission);
+  const ctxBudget = sessionContextBudget(settings);
   const ctxUsed = useApp((s) => {
     const sess = s.sessions.find((x) => x.id === s.activeSessionId);
-    return sess ? sess.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) : 0;
+    return sess ? effectiveContextTokens(sess) : 0;
   });
-  const ctxPct = Math.max(0, Math.min(999, Math.round((ctxUsed / Math.max(1, settings.maxContext)) * 100)));
+  const ctxCompacted = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.contextCompactedCount ?? 0);
+  const ctxPct = Math.max(0, Math.min(999, Math.round((ctxUsed / Math.max(1, ctxBudget)) * 100)));
+  const compressNow = () => {
+    if (isRunning()) { useApp.getState().toast('正在执行，先停止再压缩', 'warn'); return; }
+    const st = useApp.getState();
+    const sess = st.sessions.find((x) => x.id === st.activeSessionId);
+    if (!sess) return;
+    const r = compactSessionMessages(sess, st.settings, { force: true });
+    if (!r.changed) { st.toast('当前消息还少，无需压缩', 'info'); return; }
+    st.updateSession(sess.id, { contextSummary: r.summary, contextCompactedCount: r.compactedCount, contextCompactedAt: Date.now(), contextCompactedTokens: r.afterTokens });
+    st.pushAudit({ kind: 'session', actor: '用户', summary: `手动压缩上下文：${r.count} 条旧消息→摘要（约 ${r.beforeTokens}→${r.afterTokens} tok）` });
+    st.toast(`已压缩 ${r.count} 条旧消息，约省 ${Math.max(0, r.beforeTokens - r.afterTokens)} tok`, 'ok');
+  };
   const [accessOpen, setAccessOpen] = useState(false);
   const accessRef = useRef<HTMLDivElement>(null);
   const [projBusy, setProjBusy] = useState(false);
@@ -339,7 +371,7 @@ export function Composer() {
   const slashMatch = /^\/(\S*)$/.exec(text);
   const CMDS: [string, string, string, () => void][] = [
     ['new', '新会话', 'Ctrl N', () => useApp.getState().newSession()],
-    ['clear', '清空当前会话', '', () => { if (isRunning()) { useApp.getState().toast('正在执行，先停止再清空', 'warn'); return; } const s = useApp.getState(); s.updateSession(s.activeSessionId, { messages: [] }); }],
+    ['clear', '清空当前会话', '', () => { if (isRunning()) { useApp.getState().toast('正在执行，先停止再清空', 'warn'); return; } const s = useApp.getState(); s.updateSession(s.activeSessionId, { messages: [], todos: [], contextSummary: undefined, contextCompactedCount: 0, contextCompactedAt: undefined, contextCompactedTokens: undefined }); }],
     ['model', '切换模型', '', () => { setEffortOpen(true); window.setTimeout(() => window.dispatchEvent(new Event('fc:model-picker')), 80); }],
     ['settings', '打开设置', '', () => { const s = useApp.getState(); s.setPanel('settings'); s.setLayout({ leftVisible: true }); }],
     ['stop', '停止当前任务', 'Esc', () => stop()],
@@ -413,15 +445,33 @@ export function Composer() {
   const resizeRef = useRef<{ sy: number; sh: number } | null>(null);
   const [payloadOver, setPayloadOver] = useState(false);
   const [listening, setListening] = useState(false);
-  const recRef = useRef<any>(null);
   const listeningRef = useRef(false);
-  const voiceBaseRef = useRef('');
+  const voiceAnchorRef = useRef<DictationAnchor | null>(null);
+  const voiceFinalRef = useRef('');
   const voiceSegRef = useRef('');
-  const voiceRestartRef = useRef<number | null>(null);
+  const voiceSessionRef = useRef(0);
+  const nativeVoiceStopRef = useRef<VoiceStop | null>(null);
+  const stopVoiceFnRef = useRef<() => void>(() => {});
+  const holdTimerRef = useRef<number | null>(null);
+  const holdActiveRef = useRef(false);
+  const caretRef = useRef<CaretRange | null>(null);
   useEffect(() => () => {
+    voiceSessionRef.current += 1;
     listeningRef.current = false;
-    if (voiceRestartRef.current) window.clearTimeout(voiceRestartRef.current);
-    try { recRef.current?.abort?.(); } catch { /* ignore */ }
+    if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+    holdActiveRef.current = false;
+    try { nativeVoiceStopRef.current?.cancel?.(); } catch { /* ignore */ }
+    nativeVoiceStopRef.current = null;
+  }, []);
+  useEffect(() => {
+    // 长按空格在输入框外松开也要能截断采集
+    const onWinKeyUp = (e: KeyboardEvent) => {
+      if ((e.code !== 'Space' && e.key !== ' ') || !holdActiveRef.current) return;
+      holdActiveRef.current = false;
+      stopVoiceFnRef.current();
+    };
+    window.addEventListener('keyup', onWinKeyUp);
+    return () => window.removeEventListener('keyup', onWinKeyUp);
   }, []);
   useEffect(() => { try { localStorage.setItem('fangcode:input-h', String(inputH)); } catch { /* ignore */ } }, [inputH]);
 
@@ -465,12 +515,27 @@ export function Composer() {
     }
   };
 
-  const submit = () => {
-    if (running) { stop(); return; }
-    if (!text.trim() && !attachments.length) return;
-    const t = text;
+  const submit = (mode: 'auto' | 'interrupt' = 'auto') => {
+    const t = text.trim();
+    histRef.current = { idx: -1, draft: '' };
+    if (listeningRef.current || nativeVoiceStopRef.current) cancelVoice();
+    if (running) {
+      if (!t) return;
+      // 运行中回车 = 排队（逐条发送）；Alt+Enter = 立刻插队
+      if (mode === 'interrupt') {
+        setText('');
+        void sendWithInterrupt(t);
+        useApp.getState().toast('已打断当前任务，立刻发送这条', 'info');
+        return;
+      }
+      useApp.getState().enqueue(t, useApp.getState().activeModel, useApp.getState().activeSessionId);
+      setText('');
+      useApp.getState().toast(`已排队第 ${useApp.getState().queue.filter((q) => q.status === 'queued').length} 条，当前任务结束后逐条发送`, 'ok');
+      return;
+    }
+    if (!t && !attachments.length) return;
     setText('');
-    void sendMessage(t);
+    void sendMessage(text);
   };
 
   const addFiles = async (files: File[]) => {
@@ -480,96 +545,157 @@ export function Composer() {
     res.errors.forEach((e) => useApp.getState().toast(e, 'warn'));
   };
 
-  const voice = () => {
-    if (listeningRef.current) {
-      listeningRef.current = false;
-      if (voiceRestartRef.current) { window.clearTimeout(voiceRestartRef.current); voiceRestartRef.current = null; }
-      try { recRef.current?.stop?.(); } catch { /* ignore */ }
-      recRef.current = null;
-      setListening(false);
-      return;
+  const stopVoice = () => {
+    // 软停：只截断麦克风采集，保留 anchor 和会话，等最后一段 final 识别完再落进输入框
+    listeningRef.current = false;
+    if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+    const stop = nativeVoiceStopRef.current;
+    if (stop) { try { stop(); } catch { /* ignore */ } }
+    setListening(false);
+  };
+  stopVoiceFnRef.current = stopVoice;
+
+  const cancelVoice = () => {
+    // 硬取消：发消息/切走时直接丢弃未完成的识别，避免迟到文本插进已清空的输入框
+    listeningRef.current = false;
+    if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+    holdActiveRef.current = false;
+    voiceSessionRef.current += 1;
+    const stop = nativeVoiceStopRef.current;
+    nativeVoiceStopRef.current = null;
+    try { stop?.cancel?.(); } catch { /* ignore */ }
+    voiceAnchorRef.current = null;
+    setListening(false);
+  };
+
+  const rememberCaret = () => {
+    const el = taRef.current;
+    if (!el) return;
+    const start = el.selectionStart ?? el.value.length;
+    caretRef.current = { start, end: el.selectionEnd ?? start };
+  };
+
+  const insertSpaceAtCaret = (el: HTMLTextAreaElement) => {
+    const s = el.selectionStart ?? el.value.length;
+    const t = el.selectionEnd ?? s;
+    const next = el.value.slice(0, s) + ' ' + el.value.slice(t);
+    const pos = s + 1;
+    setText(next);
+    setSlashIdx(0);
+    setMentionIdx(0);
+    caretRef.current = { start: pos, end: pos };
+    requestAnimationFrame(() => {
+      const n = taRef.current;
+      if (!n) return;
+      n.focus();
+      n.setSelectionRange(pos, pos);
+      if (!inputH) { n.style.height = 'auto'; n.style.height = Math.min(360, n.scrollHeight) + 'px'; }
+    });
+  };
+
+  const applyVoiceText = () => {
+    const anchor = voiceAnchorRef.current;
+    if (!anchor) return;
+    const spoken = joinSpoken(voiceFinalRef.current, voiceSegRef.current);
+    if (!spoken) return;
+    const { text: next, caret } = composeDictation(anchor, spoken);
+    setText(next);
+    const place = () => {
+      const el = taRef.current;
+      if (!el) return;
+      if (el.value !== next) { window.setTimeout(place, 16); return; }
+      el.focus();
+      el.setSelectionRange(caret, caret);
+      caretRef.current = { start: caret, end: caret };
+      if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; }
+    };
+    requestAnimationFrame(place);
+  };
+
+  const voice = async () => {
+    if (listeningRef.current) { stopVoice(); return; }
+    // 上一次软停后还在等 final：先硬取消旧会话，避免两段结果串台
+    if (nativeVoiceStopRef.current) {
+      try { nativeVoiceStopRef.current.cancel?.(); } catch { /* ignore */ }
+      nativeVoiceStopRef.current = null;
+      voiceAnchorRef.current = null;
     }
-    const SR = (window as any).webkitSpeechRecognition || (window as any).SpeechRecognition;
-    if (!SR) { useApp.getState().toast('当前运行时没有语音识别接口（需 Tauri 外壳的 whisper.cpp）；可先手动输入，或切换到在线识别方案', 'warn'); return; }
+    const session = ++voiceSessionRef.current;
+    const el = taRef.current;
+    const current = el?.value ?? text;
+    const anchor = anchorFromTextarea(el, current, caretRef.current);
+    const selStart = anchor.before.length;
+    const selEnd = current.length - anchor.after.length;
+    voiceAnchorRef.current = anchor;
+    voiceFinalRef.current = '';
+    voiceSegRef.current = '';
+    // 有光标/选区就从那里开始；从未点过输入框则自动落到末尾
+    requestAnimationFrame(() => {
+      const t = taRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(selStart, selEnd);
+      caretRef.current = { start: selStart, end: selEnd };
+    });
+    const errText = (msg: string) => {
+      if (msg === 'NO_ENGINE') return '系统未安装语音识别语言包：请在 Windows 设置里添加中文语音识别后重试';
+      if (msg === 'NO_MIC') return '未找到可用麦克风：请检查麦克风连接与系统权限';
+      return `语音识别失败：${msg}`;
+    };
     try {
-      const rec = new SR();
-      recRef.current = rec;
+      const lang = navigator.language || 'zh-CN';
       listeningRef.current = true;
-      voiceBaseRef.current = text.trimEnd();
-      voiceSegRef.current = '';
-      const navLang = (navigator.language || 'zh-CN');
-      rec.lang = navLang.toLowerCase().startsWith('zh') ? 'zh-CN' : navLang;
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.maxAlternatives = 5;
-      rec.onresult = (ev: any) => {
-        let transcript = '';
-        for (let i = 0; i < ev.results.length; i++) {
-          const res = ev.results[i];
-          let best = res[0];
-          for (let j = 1; j < res.length; j++) {
-            if ((res[j]?.confidence ?? 0) > (best?.confidence ?? 0)) best = res[j];
-          }
-          transcript += best?.transcript ?? '';
-        }
-        const cleaned = transcript.replace(/\s+/g, ' ').trim();
-        voiceSegRef.current = cleaned;
-        const base = voiceBaseRef.current;
-        setText(base ? (cleaned ? base + ' ' + cleaned : base) : cleaned);
-      };
-      rec.onerror = (ev: any) => {
-        const err = ev?.error;
-        if (err === 'no-speech' || err === 'aborted') return;
-        listeningRef.current = false;
-        setListening(false);
-        if (err === 'not-allowed' || err === 'service-not-allowed') useApp.getState().toast('麦克风权限被拒绝：请在系统设置允许 FangCode 使用麦克风', 'warn');
-        else if (err === 'network') useApp.getState().toast('语音识别网络不可用：请检查网络后重试', 'warn');
-        else useApp.getState().toast('语音识别失败：请靠近麦克风重试', 'warn');
-      };
-      rec.onend = () => {
-        if (!listeningRef.current || !recRef.current) { setListening(false); return; }
-        // 分段续听：把上一段识别结果并入基准文本，避免重启后覆盖已说内容
-        if (voiceSegRef.current) {
-          const b = voiceBaseRef.current;
-          voiceBaseRef.current = b ? b + ' ' + voiceSegRef.current : voiceSegRef.current;
-          voiceSegRef.current = '';
-        }
-        voiceRestartRef.current = window.setTimeout(() => {
-          if (!listeningRef.current || !recRef.current) return;
-          try { recRef.current.start(); } catch { /* ignore */ }
-        }, 180);
-      };
-      rec.start();
       setListening(true);
-      useApp.getState().toast('开始听写：说话内容实时进输入框，再点一次麦克风结束', 'info');
-    } catch {
+      const stop = await startBestVoice(lang, (ev) => {
+        if (session !== voiceSessionRef.current) return;
+        if (ev.type === 'ready') {
+          useApp.getState().toast(ev.engine === 'native' ? '在线听写不可用，已换成本机离线识别：再点麦克风或松开空格截断语音' : '已开始听写：再点麦克风或松开空格截断语音，识别完自动填入', 'info');
+          return;
+        }
+        if (ev.type === 'partial') { voiceSegRef.current = ev.text; applyVoiceText(); return; }
+        if (ev.type === 'final') {
+          const prev = voiceFinalRef.current;
+          voiceFinalRef.current = prev ? `${prev} ${ev.text}` : ev.text;
+          voiceSegRef.current = '';
+          applyVoiceText();
+          return;
+        }
+        if (ev.type === 'error') {
+          listeningRef.current = false;
+          nativeVoiceStopRef.current = null;
+          voiceAnchorRef.current = null;
+          setListening(false);
+          useApp.getState().toast(errText(ev.message), 'warn');
+          return;
+        }
+        if (ev.type === 'end') {
+          listeningRef.current = false;
+          nativeVoiceStopRef.current = null;
+          voiceAnchorRef.current = null;
+          setListening(false);
+        }
+      });
+      if (session !== voiceSessionRef.current) { try { stop.cancel?.(); } catch { /* ignore */ } return; }
+      nativeVoiceStopRef.current = stop;
+      if (!listeningRef.current) {
+        // 启动过程中用户已经点了停止：立即软停，仍等 final
+        try { stop(); } catch { /* ignore */ }
+      } else {
+        setListening(true);
+      }
+      return;
+    } catch (e) {
+      if (session !== voiceSessionRef.current) return;
       listeningRef.current = false;
+      voiceAnchorRef.current = null;
       setListening(false);
-      useApp.getState().toast('无法启动语音识别：请检查麦克风占用与权限', 'warn');
+      useApp.getState().toast(`无法启动语音识别：${e instanceof Error ? e.message : String(e)}`, 'warn');
     }
   };
 
   return (
     <div className={`composer-wrap ${payloadOver ? 'drag-over' : ''}`} data-ui="composer" onDragOver={onComposerDragOver} onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) { e.stopPropagation(); setPayloadOver(false); } }} onDrop={(e) => void onComposerDrop(e)}>
-      {skillPop && (
-        <div className="popover dock-pop" style={{ width: 420, maxHeight: 300, overflowY: 'auto' }}>
-          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-            <span className="card-title">已启用技能</span>
-            <button className="btn small ghost icon" onClick={() => setSkillPop(false)}><Icon name="x" size={12} /></button>
-          </div>
-          {skillList.length === 0 && <span className="faint" style={{ fontSize: 12 }}>没有启用技能</span>}
-          {skillList.map((k) => (
-            <div key={k.id} style={{ marginBottom: 10 }}>
-              <div className="row" style={{ gap: 6 }}>
-                <b style={{ color: 'var(--flat-ink)', fontSize: 12.5 }}>{k.name}</b>
-                <span className="tag">{k.positions.map((p) => ({ inject: '注入', wrap: '工具包装', post: '后置审查' }[p])).join(' · ')}</span>
-                <span className="faint" style={{ fontSize: 11 }}>+{k.tokenCost} tok</span>
-              </div>
-              <div className="faint selectable" style={{ marginTop: 3, fontSize: 12, lineHeight: 1.55 }}>{useApp.getState().promptOverrides[`skill:${k.id}`] ?? k.inject}</div>
-            </div>
-          ))}
-        </div>
-      )}
+      {running && <div className="run-line" data-ui="run-line" aria-hidden="true"><span /></div>}
       <div className="scope-bar" data-ui="scope-bar">
         <div className="scope-tabs">
           <button
@@ -598,8 +724,40 @@ export function Composer() {
         </div>
         {workspaceRoot && <span className="scope-path ellipsis" title={workspaceRoot}>{workspaceRoot}</span>}
       </div>
+      {mySchedules.length > 0 && (
+        <div className="sched-strip" data-ui="schedule-strip">
+          <span className="strip-label"><Icon name="clock" size={12} />定时</span>
+          {mySchedules.slice(0, 4).map((t) => (
+            <span key={t.id} className={`sched-chip ${t.repeat !== 'none' ? 'repeat' : ''}`} title={`${t.prompt}\n${t.repeat === 'none' ? '一次性' : t.repeat} · 已跑 ${t.runs} 次`}>
+              <b>{fmtDue(t.dueAt)}</b>
+              <span className="ellipsis">{t.title}</span>
+              {t.repeat !== 'none' && <em>{({ hourly: '每小时', daily: '每天', weekly: '每周', weekday: '工作日' } as Record<string, string>)[t.repeat]}</em>}
+              <button type="button" className="x" aria-label={`取消定时任务 ${t.title}`} onClick={() => { useApp.getState().removeSchedule(t.id); useApp.getState().toast(`已取消定时任务「${t.title}」`, 'info'); }}><Icon name="x" size={11} /></button>
+            </span>
+          ))}
+          {mySchedules.length > 4 && <span className="faint" style={{ fontSize: 11 }}>+{mySchedules.length - 4}</span>}
+        </div>
+      )}
+      {queued.length > 0 && (
+        <div className="queue-strip" data-ui="queue-strip">
+          <div className="queue-head">
+            <span className="strip-label"><Icon name="list" size={12} />队列</span>
+            <span>{queued.length} 条 · 逐条发送</span>
+            <span className="grow" />
+            <button type="button" className="queue-clear" onClick={() => queued.forEach((q) => useApp.getState().updateQueue(q.id, { status: 'paused' }))}>全部取消</button>
+          </div>
+          {queued.map((q, i) => (
+            <div className="queue-item" key={q.id} data-ui="queue-item">
+              <span className="queue-idx">{i + 1}</span>
+              <span className="queue-text ellipsis">{q.content.replace(/\n+/g, ' ')}</span>
+              <button type="button" className="queue-act now" data-tip="插队：打断当前任务，先发这条" onClick={() => void insertQueueNow(q.id)}><Icon name="zap" size={12} />插队</button>
+              <button type="button" className="queue-act" aria-label="移除这条排队" data-tip="从队列移除" onClick={() => useApp.getState().updateQueue(q.id, { status: 'paused' })}><Icon name="x" size={12} /></button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="dock">
-        <div className="composer">
+        <div className={`composer ${listening ? 'voice-on' : ''}`} data-ui="composer-box">
           {slashList.length > 0 && (
             <div className="slash-pop" data-ui="slash-pop">
               {slashList.map(([id, label, key], i) => (
@@ -646,10 +804,50 @@ export function Composer() {
             rows={1}
             style={inputH > 0 ? { height: inputH } : undefined}
             value={text}
-            placeholder={running ? '正在执行… Esc 停止，或继续输入下一条' : '给 FangCode 发消息…'}
+            placeholder={running ? '正在执行… Enter 排队 · Alt+Enter 插队 · Esc 停止' : '给 FangCode 发消息…'}
             onPaste={(e) => { const files = Array.from(e.clipboardData?.files ?? []); if (files.length) { e.preventDefault(); void addFiles(files); } }}
-            onChange={(e) => { setText(e.target.value); setSlashIdx(0); setMentionIdx(0); const el = e.target; if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } }}
+            onChange={(e) => { setText(e.target.value); setSlashIdx(0); setMentionIdx(0); const el = e.target; if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } const s = el.selectionStart ?? el.value.length; caretRef.current = { start: s, end: el.selectionEnd ?? s }; }}
+            onFocus={(e) => { const el = e.currentTarget; const s = el.selectionStart ?? el.value.length; caretRef.current = { start: s, end: el.selectionEnd ?? s }; }}
+            onSelect={rememberCaret}
+            onKeyUp={(e) => {
+              if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
+                if (holdActiveRef.current) {
+                  e.preventDefault();
+                  holdActiveRef.current = false;
+                  stopVoice();
+                  return;
+                }
+                if (holdTimerRef.current !== null) {
+                  window.clearTimeout(holdTimerRef.current);
+                  holdTimerRef.current = null;
+                  e.preventDefault();
+                  insertSpaceAtCaret(e.currentTarget);
+                  return;
+                }
+              }
+              rememberCaret();
+            }}
+            onMouseUp={rememberCaret}
+            onBlur={() => {
+              if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+              if (holdActiveRef.current) { holdActiveRef.current = false; stopVoice(); }
+              rememberCaret();
+            }}
             onKeyDown={(e) => {
+              if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
+                // 长按空格说话：按下开始计时，超过阈值启动听写；短按仍正常输入空格
+                if (holdActiveRef.current) { e.preventDefault(); return; }
+                if (listeningRef.current) return;
+                if (e.repeat) { e.preventDefault(); return; }
+                e.preventDefault();
+                if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+                holdTimerRef.current = window.setTimeout(() => {
+                  holdTimerRef.current = null;
+                  holdActiveRef.current = true;
+                  void voice();
+                }, 360);
+                return;
+              }
               if (mentionList.length > 0 && slashList.length === 0) {
                 if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionList.length); return; }
                 if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionList.length) % mentionList.length); return; }
@@ -662,7 +860,28 @@ export function Composer() {
                 if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); const c = slashList[Math.min(slashIdx, slashList.length - 1)]; runCmd(c[0], c[3]); return; }
                 if (e.key === 'Escape') { e.preventDefault(); setText(''); return; }
               }
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
+              if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing && mentionList.length === 0 && slashList.length === 0) {
+                const el = e.currentTarget;
+                const hist = sentHistory();
+                if (hist.length) {
+                  const cur = histRef.current;
+                  if (e.key === 'ArrowUp' && (!text.includes('\n') || (el.selectionStart === 0 && el.selectionEnd === 0))) {
+                    e.preventDefault();
+                    if (cur.idx === -1) cur.draft = text;
+                    cur.idx = cur.idx === -1 ? hist.length - 1 : Math.max(0, cur.idx - 1);
+                    setText(hist[cur.idx]);
+                    requestAnimationFrame(() => { const n = taRef.current; if (n) { const p = n.value.length; n.setSelectionRange(p, p); } });
+                    return;
+                  }
+                  if (e.key === 'ArrowDown' && el.selectionStart === el.value.length && el.selectionEnd === el.value.length && cur.idx !== -1) {
+                    e.preventDefault();
+                    if (cur.idx >= hist.length - 1) { cur.idx = -1; setText(cur.draft); cur.draft = ''; } else { cur.idx += 1; setText(hist[cur.idx]); }
+                    requestAnimationFrame(() => { const n = taRef.current; if (n) { const p = n.value.length; n.setSelectionRange(p, p); } });
+                    return;
+                  }
+                }
+              }
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(e.altKey ? 'interrupt' : 'auto'); }
               if (e.key === 'Escape' && running) { e.preventDefault(); stop(); }
             }}
           />
@@ -672,7 +891,7 @@ export function Composer() {
               <button className={`cx-pill effort-pill ${effortOpen ? 'open' : ''}`} onClick={() => setEffortOpen(!effortOpen)} data-tip="思考档位、模型与高速模式" data-ui="effort-btn">
                 <span>思考 · {TIERS[tierIdx][1]}</span>
                 {settings.fastMode && <span className="effort-fast-on" data-tip="高速模式已开启"><Icon name="zap" size={11} />2×</span>}
-                <Icon name="chevron-down" size={11} />
+                <Icon name="chevron-down" size={11} className="cx-caret" />
               </button>
               {effortOpen && (
                 <div className={`effort-pop effort-card ${isUltra ? 'is-ultra' : ''} ${settings.fastMode ? 'is-fast' : ''}`} data-ui="effort-pop" role="dialog" aria-label="思考档位">
@@ -756,9 +975,30 @@ export function Composer() {
                 </div>
               )}
             </div>
-            <button className={`cx-pill ${skillPop ? 'open' : ''}`} onClick={() => setSkillPop(!skillPop)} data-tip="已启用技能" data-ui="skill-capsule">
-              <Icon name="skills" size={13} /><span>技能</span><span className="cx-num">{skillList.length}</span>
-            </button>
+            <div className="access-wrap skill-wrap">
+              <button type="button" className={`cx-pill skill-capsule ${skillPop ? 'open' : ''}`} onClick={() => setSkillPop(!skillPop)} data-tip="已启用技能" data-ui="skill-capsule" aria-haspopup="dialog" aria-expanded={skillPop}>
+                <Icon name="skills" size={13} /><span>技能</span><span className="cx-num">{skillList.length}</span>
+              </button>
+              {skillPop && (
+                <div className="popover dock-pop" data-ui="skill-pop" role="dialog" aria-label="已启用技能">
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                    <span className="card-title">已启用技能</span>
+                    <button className="btn small ghost icon" onClick={() => setSkillPop(false)} aria-label="关闭"><Icon name="x" size={12} /></button>
+                  </div>
+                  {skillList.length === 0 && <span className="faint" style={{ fontSize: 12 }}>没有启用技能</span>}
+                  {skillList.map((k) => (
+                    <div key={k.id} style={{ marginBottom: 10 }}>
+                      <div className="row" style={{ gap: 6 }}>
+                        <b style={{ color: 'var(--flat-ink)', fontSize: 12.5 }}>{k.name}</b>
+                        <span className="tag">{k.positions.map((p) => ({ inject: '注入', wrap: '工具包装', post: '后置审查' }[p])).join(' · ')}</span>
+                        <span className="faint" style={{ fontSize: 11 }}>+{k.tokenCost} tok</span>
+                      </div>
+                      <div className="faint selectable" style={{ marginTop: 3, fontSize: 12, lineHeight: 1.55 }}>{useApp.getState().promptOverrides[`skill:${k.id}`] ?? k.inject}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="access-wrap" ref={accessRef}>
               <button
                 type="button"
@@ -769,9 +1009,9 @@ export function Composer() {
                 aria-expanded={accessOpen}
                 onClick={() => setAccessOpen((v) => !v)}
               >
-                {accessPermission === 'full' ? <span className="access-plus">+</span> : <Icon name={currentAccess.icon} size={12} />}
+                <Icon name={currentAccess.icon} size={12} />
                 <span>{currentAccess.label}</span>
-                <Icon name="chevron-down" size={10} />
+                <Icon name="chevron-down" size={10} className="cx-caret" />
               </button>
               {accessOpen && (
                 <div className="popover access-pop" data-ui="access-pop" role="menu" aria-label="访问权限">
@@ -797,10 +1037,14 @@ export function Composer() {
               )}
             </div>
             <div
-              className={`ctx-meter ${ctxPct >= 100 ? 'over' : ctxPct >= Math.round(settings.compressThreshold * 100) ? 'warn' : ''}`}
+              className={`ctx-meter ${ctxPct >= 100 ? 'over' : ctxPct >= 80 ? 'warn' : ''}`}
               data-ui="ctx-meter"
-              data-tip={`上下文约 ${ctxUsed.toLocaleString()} / ${settings.maxContext.toLocaleString()} tok（${ctxPct}%）· 超过 ${Math.round(settings.compressThreshold * 100)}% 自动压缩`}
-              aria-label={`上下文占用 ${ctxPct}%`}
+              role="button"
+              tabIndex={0}
+              onClick={compressNow}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); compressNow(); } }}
+              data-tip={`上下文约 ${ctxUsed.toLocaleString()} / ${ctxBudget.toLocaleString()} tok（${ctxPct}%）· 超过 80% 自动压缩${ctxCompacted ? ` · 已压缩 ${ctxCompacted} 条旧消息` : ''} · 点击立即压缩`}
+              aria-label={`上下文占用 ${ctxPct}%，点击立即压缩`}
             >
               <span className="ctx-ring" style={{ ['--p' as any]: `${Math.min(100, ctxPct)}%` }} />
               <span className="ctx-label">ctx {ctxPct}%</span>
@@ -813,8 +1057,8 @@ export function Composer() {
             )}
             {text.length > 0 && <span className="composer-count">{text.length}</span>}
             <button className="dock-icon" onClick={() => fileRef.current?.click()} data-tip="添加附件"><Icon name="paperclip" size={15} /></button>
-            <button className={`dock-icon voice-btn ${listening ? 'listening' : ''}`} onClick={voice} data-tip={listening ? '停止听写' : '语音输入'} data-ui="voice-btn" aria-label={listening ? '停止语音输入' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={15} /></button>
-            <button className={`dock-send ${running ? 'stop' : ''}`} onClick={submit} disabled={!running && !text.trim() && !attachments.length} data-tip={running ? '停止（Esc）' : '发送（Enter）'} data-ui="send-btn" aria-label={running ? '停止' : '发送'}>
+            <button className={`dock-icon voice-btn ${listening ? 'listening' : ''}`} onClick={voice} data-tip={listening ? '截断语音（仍会把最后一句识别完）' : '语音输入（长按空格也可以）'} data-ui="voice-btn" aria-label={listening ? '停止语音输入' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={15} /></button>
+            <button className={`dock-send ${running ? 'stop' : ''}`} onClick={() => (running ? stop() : submit())} disabled={!running && !text.trim() && !attachments.length} data-tip={running ? '停止（Esc）· 想排队按 Enter，Alt+Enter 插队' : '发送（Enter）'} data-ui="send-btn" aria-label={running ? '停止' : '发送'}>
               <Icon name={running ? 'stop' : 'send'} size={15} />
             </button>
           </div>
@@ -833,14 +1077,32 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
   const activeModel = useApp((s) => s.activeModel);
   const activeProviderId = useApp((s) => s.activeProviderId);
   const providers = useApp((s) => s.providers);
-  // 头像与人格跟随本条回复所用模型/API 的厂商；不同厂商固定不同人格，不共用全局人格
+  const personaEnabled = useApp((s) => s.settings.personaEnabled);
+  // AI 人格开启：头像与名称跟随本条回复所用模型/API 的厂商；关闭：统一换成中性的小方头像
   const msgModel = msg.model ?? activeModel;
   const msgProviderId = msg.providerId ?? activeProviderId;
   const msgProvider = providers.find((p) => p.id === msgProviderId);
   const vendor = detectVendor(msgModel, msgProvider?.name ?? '', msgProviderId);
-  const pack = PERSONA_PACKS[vendor] ?? PERSONA_PACKS.custom;
+  const vendorPack = PERSONA_PACKS[vendor] ?? PERSONA_PACKS.custom;
+  const pack = personaEnabled ? vendorPack : PERSONA_PACKS.custom;
   const vendorLabel = VENDORS.find((v) => v.id === vendor)?.name ?? '自定义端点';
   const name = msg.agentName ?? 'FangCode';
+  const doneAt = msg.completedAt ?? msg.thinking?.endedAt;
+  const durMs = msg.durationMs ?? (doneAt ? Math.max(0, doneAt - msg.createdAt) : undefined);
+  const fmtDur = (ms: number) => ms < 1000 ? `${Math.max(1, Math.round(ms))} 毫秒` : ms < 60000 ? `${(ms / 1000).toFixed(1)} 秒` : `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`;
+  const fmtClock = (ts: number) => `${new Date(ts).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}（${new Date(ts).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })}）`;
+  const replyTip = [
+    msg.thinking?.active
+      ? '本轮正在生成…'
+      : durMs !== undefined
+        ? `本轮耗时 ${fmtDur(durMs)}`
+        : '本轮耗时：未记录',
+    doneAt ? `完成时间 ${fmtClock(doneAt)}` : '完成时间：未记录',
+    msg.tokens ? `本轮 Token ${msg.tokens.in + msg.tokens.out}（输入 ${msg.tokens.in} · 输出 ${msg.tokens.out}）` : '本轮 Token：未记录',
+    `模型 ${msgModel}${msgProvider?.name ? ` · ${msgProvider.name}` : ''}`,
+    msg.thinking?.text ? `思考 ${msg.thinking.tokens ?? 0} tok · ${msg.thinking.endedAt ? fmtDur(Math.max(0, msg.thinking.endedAt - msg.thinking.startedAt)) : '进行中'}` : '',
+    msg.toolCalls?.length ? `工具调用 ${msg.toolCalls.length} 次` : '',
+  ].filter(Boolean).join('\n');
   if (msg.role === 'user') {
     return (
       <div className="msg msg-user" data-ui="msg-user">
@@ -852,7 +1114,8 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
         {!running && (
           <div className="msg-actions" data-ui="msg-actions-user">
             <button className="msg-act" onClick={() => void copyPlain(msg.content)}><Icon name="copy" size={12} />复制</button>
-            <button className="msg-act" onClick={() => { const t = rewindForEdit(sessionId, msg.id); if (t || t === '') window.dispatchEvent(new CustomEvent('fc:composer-fill', { detail: { text: t } })); }}><Icon name="edit" size={12} />编辑重发</button>
+            <button className="msg-act" onClick={() => rewindTo(sessionId, msg.id)} data-tip="回退到这里，清空之后的对话并删除这段时间的产物"><Icon name="undo" size={12} />回退</button>
+            <button className="msg-act danger" onClick={() => deleteTurn(sessionId, msg.id)} data-tip="删除这一轮对话，已生成的产物保留"><Icon name="trash" size={12} />删除</button>
           </div>
         )}
       </div>
@@ -861,10 +1124,10 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
   const streaming = isLast && running;
   const msgFiles = !streaming && msg.content ? extractFilePaths(msg.content, vaultFiles) : [];
   return (
-    <div className={`msg msg-assistant ${continuation ? 'continuation' : ''}`} data-ui="msg-assistant">
+    <div className={`msg msg-assistant ${continuation ? 'continuation' : ''}`} data-ui="msg-assistant" data-tip={replyTip}>
       {!continuation && (
         <div className="msg-head">
-          <span className="msg-avatar persona-avatar" data-ui="msg-persona-avatar" data-tip={`${vendorLabel} · 固定人格「${pack.name}」`}>
+          <span className="msg-avatar persona-avatar" data-ui="msg-persona-avatar" data-tip={personaEnabled ? `${vendorLabel} · 固定人格「${pack.name}」` : '中性小方头像 · AI 人格已关闭'}>
             {pack.avatarFile ? (
               <img
                 src={pack.avatarFile}
@@ -899,12 +1162,13 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
           {msgFiles.map((f) => <FileChip key={f.source} path={f.source} sub={f.vault ? '工作区文件' : '本机文件'} />)}
         </div>
       )}
-      {streaming && !msg.content && !msg.thinking?.active && <span className="cursor-blink" style={{ marginLeft: 30 }} />}
-      {msg.error && <div className="msg-error" style={{ marginLeft: 30 }}>{msg.error}</div>}
-      {isLast && !running && (msg.content || msg.error) && (
+      {streaming && !msg.content && !msg.thinking?.active && <span className="cursor-blink" style={{ marginLeft: 34 }} />}
+      {msg.error && <div className="msg-error" style={{ marginLeft: 34 }}>{msg.error}</div>}
+      {(msg.content || msg.error) && (
         <div className="msg-actions" data-ui="msg-actions-assistant">
           <button className="msg-act" onClick={() => void copyPlain(msg.content || '')}><Icon name="copy" size={12} />复制</button>
-          <button className="msg-act" onClick={() => void regenerate(sessionId)}><Icon name="refresh" size={12} />重新生成</button>
+          {isLast && !running && <button className="msg-act" onClick={() => void regenerate(sessionId)}><Icon name="refresh" size={12} />重做</button>}
+          {!running && <button className="msg-act danger" onClick={() => deleteMessage(sessionId, msg.id)}><Icon name="trash" size={12} />删除</button>}
         </div>
       )}
     </div>
@@ -927,8 +1191,10 @@ export function MainPanel() {
   const asks = useApp((s) => s.asks);
   const convRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
+  const [ctxCardOpen, setCtxCardOpen] = useState(false);
   const settings = useApp((s) => s.settings);
   const tokens = useApp((s) => s.tokens);
+  const xiaofangOpen = useApp((s) => s.xiaofangOpen);
 
   const lastUserTs = useMemo(() => {
     const u = [...session.messages].reverse().find((m) => m.role === 'user');
@@ -937,19 +1203,23 @@ export function MainPanel() {
   const sessionAsks = asks.filter((a) => a.ts >= lastUserTs && a.ts > 0);
 
   const askKey = sessionAsks.map((a) => a.id).join(',');
+  // 首次进入某个会话必须落到底部，之后再按"是否贴近底部"决定是否跟随
+  const initedRef = useRef<string>('');
   useEffect(() => {
     const el = convRef.current;
     if (!el) return;
+    const first = initedRef.current !== session.id;
+    initedRef.current = session.id;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 240;
     const pendingAsk = sessionAsks.some((a) => a.status === 'pending');
-    if (!nearBottom && !running && !pendingAsk) return;
+    if (!first && !nearBottom && !running && !pendingAsk) return;
     // 等一帧布局稳定（提问卡/工具卡展开后高度会变），两次校准到底部
     el.scrollTop = el.scrollHeight;
     const raf = requestAnimationFrame(() => {
       if (convRef.current) convRef.current.scrollTop = convRef.current.scrollHeight;
     });
     return () => cancelAnimationFrame(raf);
-  }, [session.messages.length, session.messages[session.messages.length - 1]?.content?.length, session.messages[session.messages.length - 1]?.toolCalls?.length, running, askKey]);
+  }, [session.id, session.messages.length, session.messages[session.messages.length - 1]?.content?.length, session.messages[session.messages.length - 1]?.toolCalls?.length, running, askKey]);
 
   const drop = async (e: React.DragEvent) => {
     e.preventDefault(); setDragging(false);
@@ -978,24 +1248,48 @@ export function MainPanel() {
   const lastAsstId = [...session.messages].reverse().find((m) => m.role === 'assistant')?.id;
   const isRunningThis = running && useApp.getState().runningSessionId === session.id;
 
+  if (xiaofangOpen) return <XiaofangPanel />;
+
   return (
     <main className="main" data-ui="main" onDragOver={(e) => { e.preventDefault(); if (!dragging) setDragging(true); }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }} onDrop={(e) => void drop(e)}>
       {dragging && <div className="drop-veil">松开鼠标加入附件</div>}
+      <DotField />
       <div className="conv" ref={convRef} data-ui="conv">
         <div className="conv-inner" key={session.id} data-ui="conv-inner">
+          {session.contextSummary && (
+            <div className={`ctx-summary-card ${ctxCardOpen ? 'open' : ''}`} data-ui="ctx-summary-card">
+              <button className="ctx-summary-head" onClick={() => setCtxCardOpen((o) => !o)}>
+                <Icon name="layers" size={13} />
+                <span>上下文已压缩 · 前 {session.contextCompactedCount ?? 0} 条消息已归并为摘要{session.contextCompactedTokens ? ` · 约 ${session.contextCompactedTokens} tok` : ''}</span>
+                <em>{ctxCardOpen ? '收起' : '查看摘要'}</em>
+                <Icon name="chevron-down" size={12} />
+              </button>
+              {ctxCardOpen && <pre className="ctx-summary-body">{session.contextSummary}</pre>}
+            </div>
+          )}
+          {session.todos && session.todos.length > 0 && (
+            <div className="todo-card" data-ui="todo-card">
+              <div className="todo-head"><Icon name="check" size={12} /><b>任务清单</b><span>{session.todos.filter((t) => t.status === 'done').length}/{session.todos.length}</span></div>
+              {session.todos.map((t) => <div key={t.id} className={`todo-item ${t.status}`}><i aria-hidden="true" />{t.text}</div>)}
+            </div>
+          )}
           {session.messages.length === 0 && (
             <div className="empty" data-ui="empty-state">
-              <div className="hero-tile"><AppLogo size={58} /></div>
-              <div className="empty-title">有什么可以帮你的？</div>
-              <div className="empty-sub">FangCode 可以读写工作区、运行命令、直接改界面</div>
-              <div className="suggest-grid">
-                {QUICK.map(([sg, ic], i) => (
-                  <button key={sg} className="suggest-card" onClick={() => suggest(sg)} style={{ animationDelay: `${i * 40}ms` }}>
-                    <span className="suggest-ic"><Icon name={ic} size={15} /></span>
-                    <span className="ellipsis">{sg}</span>
-                    <Icon name="arrow-up-right" size={13} />
-                  </button>
-                ))}
+              <div className="empty-core">
+                <div className="hero-tile"><AppLogo size={58} /></div>
+                <div className="empty-title">有什么可以帮你的？</div>
+                <div className="empty-sub">FangCode 可以读写工作区、运行命令、直接改界面</div>
+                <div className="empty-quick-head"><span>今天该做些什么</span><span>点击直接开始</span></div>
+                <div className="suggest-grid">
+                  {QUICK.map(([sg, ic], i) => (
+                    <button key={sg} className="suggest-card" onClick={() => suggest(sg)} style={{ animationDelay: `${i * 40}ms` }}>
+                      <span className="suggest-ic"><Icon name={ic} size={15} /></span>
+                      <span className="ellipsis">{sg}</span>
+                      <Icon name="arrow-up-right" size={13} />
+                    </button>
+                  ))}
+                </div>
+                <div className="empty-daily" data-ui="empty-daily"><DayHeatmap weeks={18} hero dock /></div>
               </div>
             </div>
           )}
