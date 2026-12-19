@@ -6,6 +6,7 @@ import { refreshBalance, pullFreeModels, switchModel, syncCatalog } from '../cor
 import { proposeSelfMod } from '../core/selfmod';
 import { useWorkspace } from '../core/workspace';
 import { openLocalFolderAsWorkspace, leaveWorkspaceProject } from '../core/project';
+import { getPluginCommands } from '../core/plugins';
 
 interface Cmd { id: string; title: string; hint?: string; icon: string; run: () => void }
 
@@ -41,7 +42,7 @@ export function CommandPalette() {
       { id: 'acc-readonly', title: '访问权限：只读访问（拒绝写入与命令）', icon: 'lock', run: () => { useApp.getState().setSettings({ accessPermission: 'readonly' }); useApp.getState().toast('访问权限：只读访问', 'ok'); } },
       { id: 'acc-ask', title: '访问权限：询问后修改', icon: 'shield', run: () => { useApp.getState().setSettings({ accessPermission: 'ask' }); useApp.getState().toast('访问权限：询问后修改', 'ok'); } },
       { id: 'acc-full', title: '访问权限：完全访问（直接写入与执行）', icon: 'unlock', run: () => { useApp.getState().setSettings({ accessPermission: 'full' }); useApp.getState().toast('访问权限：完全访问', 'warn'); } },
-      { id: 'fast-toggle', title: s.settings.fastMode ? '关闭高速模式（×2 速度）' : '开启高速模式（×2 速度 · 用量增加）', icon: 'zap', run: () => { const next = !useApp.getState().settings.fastMode; useApp.getState().setSettings({ fastMode: next }); useApp.getState().toast(next ? '高速模式已开启：速度约 ×2，用量增加' : '高速模式已关闭', next ? 'warn' : 'ok'); } },
+      { id: 'fast-toggle', title: s.settings.fastMode ? '关闭高速模式' : '开启高速模式（减少铺垫；官方端点走加速线路）', icon: 'zap', run: () => { const next = !useApp.getState().settings.fastMode; useApp.getState().setSettings({ fastMode: next }); useApp.getState().toast(next ? '高速模式已开启：官方端点走加速线路，其余按实际速度' : '高速模式已关闭', next ? 'ok' : 'ok'); } },
       { id: 'pin-active', title: s.sessions.find((x) => x.id === s.activeSessionId)?.pinned ? '取消置顶当前会话' : '置顶当前会话', icon: 'pin', run: () => useApp.getState().togglePinSession(useApp.getState().activeSessionId) },
       { id: 'm-mock', title: '切换模型：Fang 模拟（离线全链路）', icon: 'model', run: () => switchModel('mock', 'mock-fang') },
       { id: 'm-deepseek', title: '切换模型：DeepSeek V4.1 Flash', icon: 'model', run: () => switchModel('deepseek', 'deepseek-flash') },
@@ -52,12 +53,12 @@ export function CommandPalette() {
       { id: 'sync-cat', title: '联网同步模型目录', icon: 'refresh', run: () => void syncCatalog(true, true) },
       { id: 'free', title: '拉取 OpenRouter 免费模型', icon: 'download', run: () => void pullFreeModels() },
       { id: 'bal', title: '刷新余额', icon: 'refresh', run: () => void refreshBalance() },
-      { id: 'tier-min', title: '思考档位：轻度（≤512 tok）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'minimal', thinkingTokenLimit: 512, autoTier: false }) },
-      { id: 'tier-std', title: '思考档位：中（≤2k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'standard', thinkingTokenLimit: 2000, autoTier: false }) },
-      { id: 'tier-deep', title: '思考档位：高（≤8k）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'deep', thinkingTokenLimit: 8000, autoTier: false }) },
-      { id: 'tier-unl', title: '思考档位：极高（不限 token，仍受时长闸）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'unlimited', thinkingTokenLimit: 0, autoTier: false }) },
-      { id: 'tier-max', title: '思考档位：最高（不限 token，仍受时长闸）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'max', thinkingTokenLimit: 0, autoTier: false }) },
-      { id: 'tier-ultra', title: '思考档位：Ultra（星轨流光 · 不限 token）', icon: 'zap', run: () => useApp.getState().setSettings({ thinkingTier: 'ultra', thinkingTokenLimit: 0, autoTier: false }) },
+      { id: 'tier-min', title: '思考档位：轻度（仅提示，不截断）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'minimal', autoTier: false }) },
+      { id: 'tier-std', title: '思考档位：中（仅提示，不截断）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'standard', autoTier: false }) },
+      { id: 'tier-deep', title: '思考档位：高（仅提示，不截断）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'deep', autoTier: false }) },
+      { id: 'tier-unl', title: '思考档位：极高（不截断）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'unlimited', autoTier: false }) },
+      { id: 'tier-max', title: '思考档位：最高（不截断）', icon: 'brain', run: () => useApp.getState().setSettings({ thinkingTier: 'max', autoTier: false }) },
+      { id: 'tier-ultra', title: '思考档位：Ultra（星轨流光 · 不截断）', icon: 'zap', run: () => useApp.getState().setSettings({ thinkingTier: 'ultra', autoTier: false }) },
       { id: 'v-claude', title: '思考动画变体：Claude Code（默认）', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'claude' }) },
     { id: 'v-codex', title: '思考动画变体：Codex 扫光', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'codex' }) },
       { id: 'v-star', title: '思考动画变体：星芒（CC 同款）', icon: 'sparkles', run: () => useApp.getState().setSettings({ thinkingVariant: 'star' }) },
@@ -71,6 +72,7 @@ export function CommandPalette() {
       { id: 'perm', title: '自改权限切换：只读 → 提案 → 直接', icon: 'shield', run: () => { const p = useApp.getState().settings.selfModPermission; useApp.getState().setSettings({ selfModPermission: p === 'readonly' ? 'propose' : p === 'propose' ? 'direct' : 'readonly' }); } },
       { id: 'reset-tok', title: '重置外观令牌', icon: 'rotate-ccw', run: () => proposeSelfMod({ kind: 'tokens', title: '重置全部外观令牌', payload: { signal: '#4a98f0', radiusScale: 1, density: 1, fontScale: 1, motionMs: 1 } }, '用户') },
     ];
+    for (const c of getPluginCommands()) list.push({ id: c.id, title: c.title, icon: c.icon || 'sparkles', run: c.run });
     return list;
   }, [open]);
 

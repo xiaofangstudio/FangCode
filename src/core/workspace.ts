@@ -37,6 +37,8 @@ interface WorkspaceState {
   deckOpen: boolean;
   deckMode: DeckMode;
   deckWidth: number;
+  deckMaximized: boolean;
+  deckPeek: boolean;
   tabs: ViewerTab[];
   activeId: string | null;
   canvasItems: CanvasItem[];
@@ -50,6 +52,9 @@ interface WorkspaceState {
   toggleDeck: () => void;
   setDeckMode: (m: DeckMode) => void;
   setDeckWidth: (w: number) => void;
+  setDeckMaximized: (v: boolean) => void;
+  toggleDeckMaximized: () => void;
+  setDeckPeek: (v: boolean) => void;
   closeTab: (id: string) => void;
   setActive: (id: string | null) => void;
   addCanvas: (it: Omit<CanvasItem, 'id' | 'ts' | 'x' | 'y'> & { x?: number; y?: number }) => string;
@@ -71,6 +76,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   deckOpen: saved.deckOpen ?? false,
   deckMode: saved.deckMode ?? 'viewer',
   deckWidth: saved.deckWidth ?? 480,
+  deckMaximized: false,
+  deckPeek: false,
   tabs: Array.isArray(saved.tabs) ? saved.tabs : [],
   activeId: saved.activeId ?? null,
   canvasItems: Array.isArray(saved.canvasItems) ? saved.canvasItems : [],
@@ -100,10 +107,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     return tab.id;
   },
   openCanvas: () => set({ deckOpen: true, deckMode: 'canvas' }),
-  closeDeck: () => set({ deckOpen: false }),
-  toggleDeck: () => set((s) => ({ deckOpen: !s.deckOpen })),
+  closeDeck: () => set({ deckOpen: false, deckMaximized: false, deckPeek: false }),
+  toggleDeck: () => set((s) => s.deckOpen ? { deckOpen: false, deckMaximized: false, deckPeek: false } : { deckOpen: true }),
   setDeckMode: (m) => set({ deckMode: m, deckOpen: true }),
-  setDeckWidth: (w) => set({ deckWidth: Math.max(360, Math.min(980, Math.round(w))) }),
+  setDeckWidth: (w) => set({ deckWidth: Math.max(320, Math.min(4000, Math.round(w))) }),
+  setDeckMaximized: (v) => set(v ? { deckMaximized: true, deckPeek: false } : { deckMaximized: false, deckPeek: false }),
+  toggleDeckMaximized: () => set((s) => s.deckMaximized ? { deckMaximized: false, deckPeek: false } : { deckMaximized: true, deckOpen: true, deckPeek: false }),
+  setDeckPeek: (v) => set({ deckPeek: v }),
   closeTab: (id) => set((s) => {
     const idx = s.tabs.findIndex((t) => t.id === id);
     const tabs = s.tabs.filter((t) => t.id !== id);

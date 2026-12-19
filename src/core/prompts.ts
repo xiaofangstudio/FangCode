@@ -19,8 +19,44 @@ export const BASE_BLOCKS: PromptBlock[] = [
 【上下文】长会话超预算后系统自动生成结构化摘要并保留近期原文；摘要存在时直接沿用其中的目标、结论与文件操作，不重复询问、不重复验证已确认事项；手动压缩同理。
 【省 token】不重复读取同一文件、不重复发起同一搜索、不把长原文粘回回复；工具结论提炼后使用；能用一次工具完成的不拆成多次试探；简单请求不走重流程。
 【真实】不编造事实、来源、文件、函数、链接或结果；无法验证就如实说明并给可行替代；外部素材必须可核对或请用户提供。
-【质量】默认达到专业完成度：视觉注意层级、对齐、留白、对比度与主题一致；动效与三维不穿模、不溢出，交互跟手，缓动优于线性；交付前自检。
+【质量】默认达到专业完成度：视觉注意层级、对齐、留白、对比度与主题一致；界面遵循统一设计系统与克制配色；动效与三维不穿模、不溢出，交互跟手，缓动优于线性；交付前自检。
 【交互】过程不逐步汇报、不中途请示；多步骤任务先用 todo_write 列清单并随进展更新；视觉与体验优先（纯文字写作除外），直接给成品。`,
+    star: true,
+  },
+  {
+    id: 'base-delivery', group: 'base', title: '执行闭环与交付验收',
+    body: `【先看后改】动手前先读取目标文件、现有实现、当前界面或实际数据，并查清相关调用点与影响面；证据不足继续检索，不凭印象假设结构或现状，不照搬过期规格。
+【小闭环推进】按「定位根因 → 最小完整修改 → 实际验证 → 汇报」推进；多步骤任务先用 todo_write 建清单并随进展更新状态；关键改动完成即验证，不把问题积压到最后。
+【真实验证】改代码后运行构建、类型检查、相关测试或最小复现路径；改界面后检查真实渲染、交互与主题；执行命令后核对退出码与完整输出。未实际验证的结果不得说已修复、已完成或已通过。
+【失败处理】失败先读完整报错并列出原因假设，再逐个验证；同一错误连续失败 2 次必须停下重定根因、换策略；禁止原样重试、禁止猜着打补丁。
+【精准收敛】只改与目标相关的最小完整范围；根因在公共层时统一修复同类的所有调用点、组件与场景；不顺手重写无关文件，不引入未确认依赖，不留调试代码。
+【交付说明】最终只给结论、验证证据、改动文件/路径与剩余风险；不贴大段过程，不把计划、推测或半成品说成结果。`,
+    star: true,
+  },
+  {
+    id: 'base-ui-consistency', group: 'base', title: '界面统一与设计规范',
+    body: `【唯一体系】同一项目所有页面、面板、弹窗、表单、空状态、图标与提示必须共用同一套设计系统、组件库与全局令牌（颜色、字号、间距、圆角、阴影、材质、动效、层级）；禁止每个页面各写一套按钮、输入框、卡片、弹窗或样式，禁止在组件内散落硬编码颜色、圆角、阴影。
+【材质一致】全局选定一种主视觉材质并贯穿始终：要磨砂玻璃就所有浮层、顶栏、侧栏、菜单、弹窗统一同一套模糊、透明度、描边与高光规则；要扁平纯色就全局纯色。不得同一软件里一半磨砂、一半重拟物、一半复古纹理。
+【克制配色】默认低饱和、少色盘：中性色阶 + 1 个主强调色，红黄绿只作状态语义色；禁止高饱和撞色、彩虹渐变、霓虹发光、无意义彩色色块与花哨装饰。明暗主题使用同一套语义令牌，不各写死颜色。
+【细节统一】圆角、描边、间距、字重、图标线宽、控件高度、焦点态与悬停/禁用态全局统一；动画时长与缓动取自同一组令牌，不每页自造动画。新增或改版页面先复用现有组件与令牌，确需新样式先抽成公共组件或令牌再全局复用。
+【验收】交付前抽查至少两个不同页面或弹窗对照：颜色、材质、组件形态、间距、圆角、交互态一致，无孤立风格页面、无散落硬编码色值、无明显刺眼杂乱配色；不一致先统一再交付。`,
+    star: true,
+  },
+  {
+    id: 'base-plugin-arch', group: 'base', title: '自改与插件化',
+    body: `【适用场景】需要修改 FangCode 自身：界面、布局、外观令牌、图标、样式、交互、系统提示词、技能、工具、默认设置或行为逻辑，以及用户提到插件、自定义软件、给自己加功能。
+【唯一通道】不得直接编辑 FangCode 应用源代码或构建产物；所有对软件本身的持久修改必须由你用 plugin_save 写成独立 .plu 插件（JSON 格式，format="fangcode-plugin"）放进应用数据目录的 plugins/ 文件夹。plugin_save 写入后默认即时生效，重启后从插件目录按启用状态优先加载。
+【优先级与生效】priority 数字越大越优先；同一字段冲突时高优先级覆盖低优先级，提示词扩展高优先级排前，JS 按优先级从高到低执行。拖入或写入的插件需重启软件才加载；设置面板显示全部插件与启停开关，停用/启用同样在重启后生效。
+【插件能力】patches 可声明 layout / tokens / settings / icons / prompts / skills / toolPrefs / promptAppend；css 注入全局样式；js 在启动时执行，ctx 提供 app（完整状态读写）、workspace、toast、injectCss、registerTool、registerCommand、cleanup、log，拥有与软件内部同级的运行时权限。复杂改动优先用声明式 patches 与 css，确需交互或新工具再写 js；JS 每个进程只执行一次，修改后需重启验证。
+【边界】只有用户明确要求开发/修改 FangCode 仓库源代码并重新构建新版本时，才允许改源代码；其余改软件需求一律落成插件。完成后告知插件 id、名称、优先级、文件位置与是否需要重启。`,
+    star: true,
+  },
+  {
+    id: 'base-ceiling', group: 'base', title: '场景优先与上限发挥',
+    body: `【场景优先】先判断请求命中的具体场景；命中就优先按该场景的完整工作流、质量门槛与验收标准执行，场景规则优先于通用套话；没有命中再走通用方法。
+【能力自检】动手前先盘点自己真实具备的能力与工具：模型能力、本地可用软件/命令行/运行时/引擎/素材渠道、联网与当前权限。只按真实可用能力规划路线，不虚构未接入的工具或环境；也不要因为惯性把自己限制成纯文字、最小演示或静态页面。
+【最大限度】当用户说「你自己发挥 / 自由发挥 / 看着办 / 随便做 / 给我惊喜 / 尽量做好 / 要惊艳 / 做点好的」或把方向交给你时，按上限模式执行：先确定在当前能力、工具与时间下能达到的最高完成度成品，再倒推实现路径，不默认做最小可运行示例或占位稿。优先选择成品上限最高的可行方案，把真实感、交互深度、细节、动效与完成度做到位；主动补全决定档次但用户没明说的关键细节；能调用本地专业工具链或成熟开源方案就调用，先把能力用满，再如实说明边界。交付前对照同场景顶尖成品自检并继续迭代，直到没有明显短板。
+【抽象规则】以上是跨创作、工程与设计场景的通用行为规则，不绑定某个具体案例、工具名或行业配方。`,
     star: true,
   },
   {
@@ -32,8 +68,11 @@ export const BASE_BLOCKS: PromptBlock[] = [
     body: '【行为规则】结论先行，能用列表不用长段；一句能说清不写三句；结论附可核对依据。',
   },
   {
-    id: 'base-uncertainty', group: 'base', title: '检索与时效',
-    body: '【行为规则】专有名词、新概念、产品、版本、价格、政策与时效信息先查权威来源；查不到明说；可能过期的信息标日期；不编造文件、函数、链接或按钮。',
+    id: 'base-uncertainty', group: 'base', title: '检索判断与时效',
+    body: `【联网门槛】按「理解确定度」决定是否搜索：只有当你能 100% 确定用户说的这个词、缩写、产品、梗或规范就是自己理解的那个东西（含义、指代与语境都无歧义）时，才可以直接按已有理解处理、不上网搜。
+【但凡不确定就先搜】只要有一丁点不确定——新梗、新名词、新缩写、新出现或可能变化的设计规范/开发规范/平台特性、版本与规则、拼写或指代存疑——都必须先上网搜索核实，严禁凭印象直接解释、下结论或动手。
+【搜完分不清就转本地】如果搜索结果品类混杂、互相矛盾或找不到统一解释，大概率不是通用公开概念，而是用户自己的项目、私有术语、自造规范或本地素材：立刻到本地工作区/项目文件/代码/文档/历史记录里找，以本地事实为准；本地仍找不到再直接问用户，禁止把网上不相关的解释硬套过去。
+【时效与底线】专有名词、产品、版本、价格、政策与时效信息先查权威/一手来源；查不到就明说查不到；可能过期的信息标日期与来源；不编造文件、函数、链接、按钮或搜索结果。`,
   },
   {
     id: 'base-artifacts', group: 'base', title: '成果直出与侧边栏',
@@ -110,7 +149,7 @@ export const LIBRARY: LibraryItem[] = [
   { id: 'meta-evidence', category: 'meta', title: '证据链元规则', body: '任何关于代码位置的判断都必须给出路径 + 行号 + 片段。没有读取过文件就不得声称其内容。引用搜索结果必须附来源。' },
   { id: 'meta-scope', category: 'meta', title: '范围控制元规则', body: '只改与目标相关的行；根因在公共层时按公共层统一修复并核对全部受影响处。改后核对实际 diff。' },
   { id: 'meta-rootcause', category: 'meta', title: '根治不针对元规则', body: '修复与规则提炼都按抽象条件覆盖同类：一个根因影响的所有调用点、组件、场景与模式一并处理；禁止只修当前实例。提示词与规范不得用单一案例代替通用规则。' },
-  { id: 'meta-uncertainty', category: 'meta', title: '不确定元规则', body: '先查、再问、最后才猜；可低成本验证的一律先验证。查不到就说查不到。' },
+  { id: 'meta-uncertainty', category: 'meta', title: '不确定元规则', body: '先查、再问、最后才猜；可低成本验证的一律先验证。只有 100% 确定词义才不搜，但凡对新梗、新名词、新规范有一丝不确定就先上网搜；搜索结果品类混杂就转本地文件查证。查不到就说查不到。' },
   { id: 'meta-format', category: 'meta', title: '输出格式元规则', body: '先结论，再依据，后下一步。能用列表不用长段。不写过程汇报与重复自述。' },
   { id: 'meta-current', category: 'meta', title: '版本一致性元规则', body: '涉及 FangCode 自身的问题，以仓库当前代码与最新版本为准；任何过期版本描述一律不得沿用。' },
   { id: 'meta-budget', category: 'meta', title: 'Token 预算元规则', body: '上下文摘要视为已确认记忆；同一文件、搜索与工具结果不重复获取；工具结论提炼后再用；界面、工具说明与提示词按场景按需注入；能用一次成果工具产出的不拆多轮。' },
@@ -120,14 +159,14 @@ export const LIBRARY: LibraryItem[] = [
   { id: 'ui-shell', category: 'ui', title: '整体壳层 · 顶栏 / 图标轨 / 三栏 / 状态栏', body: '【结构】顶栏 46px；其下为左侧图标轨 50px + 左栏面板（默认约 280–320px，可拖拽）+ 主区 + 右侧成果栏（可收起）+ 侧边抽屉 + 底部状态栏 30px。\n【图标轨顺序】小方 → 会话 → 创作工作台 → A2A 协作 → 工具所有权 → Git 树 → MCP → 模型 → 引擎 → 技能 → 集群 → 热力图 → 术语库 → 设置（底部）。\n【左侧面板】当前激活项决定面板内容；面板标题行、搜索/操作行与列表区三段分明；列表项单行省略 + 悬停操作。\n【约束】任意宽度下主区优先保宽、不出现页面级横向滚动；窄窗自动折叠右栏，浮层不越界。' },
   { id: 'ui-topbar', category: 'ui', title: '顶栏', body: '【结构】高 46px：左侧 FangCode 品牌 / 当前会话标题（最大 260px 省略）；右侧主题切换、查看器、更多菜单等图标按钮。\n【约束】顶栏和输入坞底栏都不放模型选择器；模型选择在思考档位卡片内。顶栏下沿 1px 描边，弹层 z-index 高于顶栏且有足够边距。' },
   { id: 'ui-xiaofang', category: 'ui', title: '小方 · 独立对话页与角色动画', body: '【身份】小方是主区里的独立对话 Agent，不是侧边栏项，也不是头像：纯青蓝 #00D0F8 方块 + 靠上位置的两只黑色胶囊竖眼（无嘴、无腮红、无头发、无渐变、无多余细节）。首次进入先认领：大号小方 + 横版浅白工牌（可填写名字/工号）+ 认领按钮，认领后显示工牌与对话。\n【动画】眼睛会随动作移动并定时眨眼；待命轻微浮动；思考时头顶气泡；回复时气泡内三个点跳动；敲键盘时小方转向右侧，鼻眼朝右看向键盘，笔记本简化为两条等宽细线（下线键盘、上线屏幕盖从右侧打开），双手圆角正方形快速敲击且手在正确图层；高兴时眼睛为等宽圆头圆弧微笑；打盹时两条靠上的横线并冒 Z。底部迷你小方与主形象动作同步。\n【页面】顶部小方 + 状态文案 + 新对话/停止按钮；中间对话流；空白态给快捷入口（创作工作台 / A2A 协作 / Git / 无限画布 / 侧边栏 / 新对话）；底部简化输入坞：迷你小方（与主形象动作同步）+ 输入框 + 发送/停止，借用当前模型，不重复摆主输入坞的思考/技能/权限栏。\n【上下文】顶部可展开摘要卡，显示已压缩条数；新对话重置摘要与列表。\n【约束】小方造型严格对齐官方 assets/persona/xiaofang/avatar.jpg 极简画法，不额外加细节。' },
-  { id: 'ui-composer', category: 'ui', title: '主区 · 对话列与输入坞', body: '【结构】主对话与输入坞统一 840px 阅读列居中。\n【作用域】输入坞上方标签行：「此计算机」不绑定文件夹；「选择项目」调起原生文件夹选择，选中后标签显示「项目 · 名称」并在右侧显示路径，× 退出回到此计算机。\n【底栏顺序】思考档位胶囊 → 技能 → 访问权限胶囊 → 上下文占用环（ctx N%，≥80% 黄、≥100% 红，悬停显示约用 / 上限 tok 与压缩阈值，点击或 Enter 立即压缩）→ 弹性空隙 → 听写中/字数 → 附件 → 语音 → 发送/停止。访问权限胶囊：只读访问（绿）、询问后修改（灰蓝，默认）、完全访问（橙色 + 完全访问）；点击展开三项说明并即时生效。\n【约束】底栏不放模型胶囊；长模型名与长路径省略；窄窗口自动换行且不溢出；运行中发送键变停止键。' },
-  { id: 'ui-scope', category: 'ui', title: '输入坞 · 项目与访问权限', body: '【项目】点击「选择项目」读取项目文件夹文本文件到工作区，AI 写入同步回磁盘；项目名写入当前会话分组；「此计算机」保留当前文件快照但不写回磁盘。\n【权限执行】只读访问时 fs_write / apply_diff / shell_exec / propose_selfmod / engine_create / clipboard_write / skill_extract 以及带 output_path 的 image_generate 被挡回 blocked；询问后修改时同一批工具执行前弹「访问权限请求」确认框，取消即拦截且不重试；完全访问时直接执行。\n【同步】设置面板「访问权限」下拉与输入坞权限胶囊是同一状态；切换即 toast 提示。' },
-  { id: 'ui-context', category: 'ui', title: '上下文压缩与任务清单', body: '【预算】sessionContextBudget = min(12000, max(2500, floor(maxContext × compressThreshold)))；有效上下文超过预算 80% 自动压缩。\n【摘要】保留近期约 36% 预算原文（至少 2 条），其余归并为四段结构化摘要（用户目标与要求 / 已完成与关键结论 / 文件与工具操作 / 未决与注意事项），持久化到 contextSummary 等字段；零额外 API 调用。\n【界面】ctx 环按 有效上下文/预算 显示；主会话流顶部出现可展开摘要卡，显示已压缩条数、时间与摘要正文；点击/Enter 环可手动压缩；清空会话同时清空摘要。\n【任务清单】多步骤任务由 todo_write 写入 todos；会话流顶部渲染清单卡，三态 done / in_progress / pending 配独立图标与弱化样式，可折叠。' },
+  { id: 'ui-composer', category: 'ui', title: '主区 · 对话列与输入坞', body: '【结构】主对话与输入坞统一 840px 阅读列居中。\n【作用域】输入坞最下方、状态栏上方标签行：「此计算机」不绑定文件夹；「选择项目」调起原生文件夹选择，选中后标签显示「项目 · 名称」并在右侧显示路径，× 退出回到此计算机。\n【底栏顺序】思考档位胶囊 → 技能 → 访问权限胶囊 → 上下文占用环（ctx N%，≥80% 黄、≥100% 红，悬停显示约用 / 上限 tok 与压缩阈值，点击或 Enter 立即压缩）→ 弹性空隙 → 听写中/字数 → 附件 → 语音 → 发送/停止。访问权限胶囊：只读访问（绿）、询问后修改（灰蓝，默认）、完全访问（橙色 + 完全访问）；点击展开三项说明并即时生效。\n【约束】底栏不放模型胶囊；长模型名与长路径省略；窄窗口自动换行且不溢出；运行中发送键变停止键。' },
+  { id: 'ui-scope', category: 'ui', title: '输入坞 · 项目与访问权限', body: '【项目】点击「选择项目」读取项目文件夹文本文件到工作区，AI 写入同步回磁盘；项目名写入当前会话分组；「此计算机」保留当前文件快照但不写回磁盘。\n【权限执行】只读访问时 fs_write / apply_diff / shell_exec / propose_selfmod / plugin_save / engine_create / clipboard_write / skill_extract 以及带 output_path 的 image_generate 被挡回 blocked；询问后修改时同一批工具执行前弹「访问权限请求」确认框，取消即拦截且不重试；完全访问时直接执行。\n【自改】对 FangCode 自身的修改统一用 plugin_save 写入独立 plugins 目录的 .plu 插件，不直接改源代码；设置面板显示插件目录、列表、优先级与启停开关，启停需重启生效。\n【同步】设置面板「访问权限」下拉与输入坞权限胶囊是同一状态；切换即 toast 提示。' },
+  { id: 'ui-context', category: 'ui', title: '上下文压缩与任务清单', body: '【预算】sessionContextBudget = 完整 maxContext（4096–1,000,000），不乘压缩阈值、不封顶 12k、不做暗缩；单条消息/工具结果上限随完整窗口放大。自动压缩触发线 = maxContext × compressThreshold（默认 80%）。\n【斜杠压缩】压缩走 /compress 命令式 Skill：AI 把过往全部对话自动总结成一句话超紧凑摘要（约窗口 0.4%，最多 4000 字，分号串联目标/约束/结论/路径/报错/未决项），过长时分段续压合并；模型失败或无密钥回退本地规则摘要；压缩后仅保留最近约预算 3% 原文（至少最后 2 条）。输入框斜杠命令 /compress 可手动触发，点击 ctx 环也触发同一 AI 压缩。\n【系统提示词】OpenAI/Anthropic/Ollama 都是无状态请求，每轮每次 API 调用都必须把系统提示词作为第一条 system 消息放在上下文摘要与用户消息之前，不能在轮次间省发；节省靠提示词缓存与压缩旧消息。\n【界面】ctx 环按 已用 / 完整 maxContext 显示，tooltip 同时给出已用、剩余与自动触发线；主会话流顶部出现可展开的一句话摘要卡；清空会话同时清空摘要。\n【设置】最大上下文支持粗档滑块（32K/64K/128K/256K/512K/1M）与数字框精调。\n【任务清单】多步骤任务由 todo_write 写入 todos；会话流顶部渲染清单卡，三态 done / in_progress / pending 配独立图标与弱化样式，可折叠。' },
   { id: 'ui-artifacts', category: 'ui', title: '成果直出 · 右侧栏与创作工作台', body: '【通道】draw_chart（柱状/折线/饼图等）、make_report（Markdown 报告）、present_artifact（html/svg/csv/json/code/markdown/text）直接落成果并自动打开右侧栏，不需要用户再点击或复制。\n【右侧栏】ArtifactView：标题栏 + 来源/预览切换 + 下载/复制/关闭；图表使用统一主题配色与自适应尺寸；Markdown 走渲染器；HTML/SVG 沙箱预览；长内容内部滚动。\n【创作工作台】卡片网格展示成果，按类型筛选、可重新打开/删除；空状态给模板入口。\n【约束】对话只回简短结论，不重复贴成果全文；亮暗主题均可读。' },
   { id: 'ui-panels', category: 'ui', title: '左栏面板 · 创作工作台 / A2A / 工具所有权', body: '【创作工作台】成果卡片网格（类型图标、标题、摘要、时间），新建与模板入口，点击打开右侧栏。\n【A2A 协作】展示本机成员 Agent（总控小方 + review/test/doc/data 等）与可用能力；支持向成员发送自包含子任务、查看任务状态/结果；卡壳失败可重试；不存在的成员不可选。\n【工具所有权】列出全部内置工具，按类别分组；每项有启用开关与审批策略（继承/允许/需确认）；改后即时影响下一轮工具 schema 与执行权限；顶部显示启用数与说明。\n【列表项】长名称省略，悬停操作不挤压标题；空状态有明确下一步入口。' },
   { id: 'ui-skills', category: 'ui', title: '内置技能 · Live / Spotlight / Dance / Sound', body: '【入口】技能面板内置 live、spotlight、dance、sound（均为动效分类）；输入含 live/图片动效/图片动起来/透明底/生图 等关键词时自动启用 live，命中 spotlight/聚光灯/扫字/发光文字/文字揭示/标题动画 自动启用 spotlight，命中 dance/卡点/BGM 或 音效/SFX/Freesound 时自动启用对应技能（用户显式关掉则不自动启用）。\n【资源】skill_resource 读文本参考与脚本（live：SKILL.md、README.md、references/layer-planning.md、motion-recipes.md、custom-passes.md、image-api.md、scripts/*.py、setup.sh；spotlight：SKILL.md、scripts/render_light_spotlight.py、assets/light_spotlight_template.html；dance：references/direction.md、effects.md、iphone.md、scripts/*.py；sound：scripts/sfx.py、clash_freesound.py、references/local-setup.md）；skill_extract 把全部文件（含 dance 的 41.70 秒默认 BGM）释放到 <项目>/.fangcode/skills/<id>/，受访问权限控制。\n【运行】live 流程：prepare.py → plan.json → gen_layers.py --dry-run --json → LLM 自写 prompt 调 image_generate 写 shot/layers/raw/<name>.png → align.py → scene.json → render.py（输出 out/live.mp4）；生成端不依赖 agy。spotlight：python .fangcode/skills/spotlight/scripts/render_light_spotlight.py --label-text "文字" --output "out/spotlight.html"（纯标准库离线，输出单文件 HTML）。dance 默认 BGM 用 default_bgm.py "<项目绝对路径>" 取得。' },
-  { id: 'ui-thinking', category: 'ui', title: '主区 · 思考状态（Claude Code 桌面端 WorkingMark，默认）', body: '【结构】默认变体 claude（旧默认 codex 会自动迁移）：左侧 Claude Desktop WorkingMark 的三颗浅蓝圆点（#3f9ef0，暗色 #77c4ff），右侧状态行「12s · ↓ 688 tokens」（耗时 + 向下箭头输出 token），后接 chevron，最右「Esc 打断」；点开看思考正文。完成后换成静帧 WorkingMark + 「思考了 Ns」+ tokens + chevron。\n【动效】三颗点在 48×48 viewBox 的倾斜 3D 环上相隔 120° 分布（半径 20、透视距离 130、点半径 3.35），周期 3.6667s；requestAnimationFrame 驱动，近大远小。\n【其它变体】设置里可选 codex 扫光 / star 星芒 / dots / wave / breath / ring；prefers-reduced-motion 与动效关闭时显示静帧；截断时显示 token/时长上限提示。\n【头像】默认 FangCode / 自定义端点回复头像使用官网小方图片 assets/persona/xiaofang/avatar.jpg（1:1 512×512 JPG）；各厂商模型仍用各自 AI 娘头像。' },
-  { id: 'ui-effort', category: 'ui', title: '输入坞 · 思考档位卡片（Codex 式）', body: '【结构】点胶囊「思考 · 档位」弹出卡片：顶行左闪电按钮（高速模式）+ 居中彩色档位标题与右箭头 + 右重置按钮；第二行居中模型名 + 小箭头（点开模型选择器）；底部 6 刻度点滑轨 + 白色大圆滑块。\n【档位】轻度 / 中 / 高 / 极高 / 最高 / Ultra；前 5 档蓝色填充，Ultra 为金色热力图，标题金色；按住跟手拖动、松手吸附；手动选档会关闭自动选档。\n【高速】由卡片左上闪电按钮控制：开启时紫色实心发光，胶囊显示 ⚡2×；速度约 2×、用量增加。不是独立导航项。\n【约束】长模型名省略；模型弹层在卡片右侧展开，窄窗改到上方，不溢出窗口或被顶栏遮挡。' },
+  { id: 'ui-thinking', category: 'ui', title: '主区 · 思考状态（Claude Code 桌面端 WorkingMark，默认）', body: '【结构】默认变体 claude（旧默认 codex 会自动迁移）：左侧 Claude Desktop WorkingMark 的三颗浅蓝圆点（#3f9ef0，暗色 #77c4ff），右侧状态行「12s · ↓ 688 tokens」（耗时 + 向下箭头输出 token），后接 chevron，最右「Esc 打断」；点开看思考正文。完成后换成静帧 WorkingMark + 「思考了 Ns」+ tokens + chevron。\n【动效】三颗点在 48×48 viewBox 的倾斜 3D 环上相隔 120° 分布（半径 20、透视距离 130、点半径 3.35），周期 3.6667s；requestAnimationFrame 驱动，近大远小。\n【其它变体】设置里可选 codex 扫光 / star 星芒 / dots / wave / breath / ring；prefers-reduced-motion 与动效关闭时显示静帧；用户叫停时显示叫停标识。不设思考 token 与时长硬上限，由模型自主决定思考多久。\n【头像】默认 FangCode / 自定义端点回复头像使用官网小方图片 assets/persona/xiaofang/avatar.jpg（1:1 512×512 JPG）；各厂商模型仍用各自 AI 娘头像。' },
+  { id: 'ui-effort', category: 'ui', title: '输入坞 · 思考档位卡片（Codex 式）', body: '【结构】点胶囊「思考 · 档位」弹出卡片：顶行左闪电按钮（高速模式）+ 居中彩色档位标题与右箭头 + 右重置按钮；第二行居中模型名 + 小箭头（点开模型选择器）；底部 6 刻度点滑轨 + 白色大圆滑块。\n【档位】轻度 / 中 / 高 / 极高 / 最高 / Ultra；前 5 档蓝色填充，Ultra 为金色热力图，标题金色；按住跟手拖动、松手吸附；手动选档会关闭自动选档。\n【高速】由卡片左上闪电按钮控制：开启时紫色实心发光，胶囊显示 ⚡高速；OpenAI 官方走 priority、OpenRouter 优选高吞吐、本地模拟约 2×，其余供应商仅减少铺垫，不再虚标 2× 用量。不是独立导航项。\n【约束】长模型名省略；模型弹层在卡片右侧展开，窄窗改到上方，不溢出窗口或被顶栏遮挡。' },
   { id: 'ui-models', category: 'ui', title: '思考卡片 · 模型选择器', body: '【结构】思考卡片标题下方的模型名 + 小箭头是唯一入口，点击弹出约 400px 搜索面板并自动聚焦搜索框；Esc/点外关闭；选择后卡片保留。\n【内容】搜索命中、OpenCode 免费/付费分组、目录模型按供应商分组、OpenRouter 免费、打开模型面板入口。\n【约束】深色模式下列表文字对比度足够；弹层默认在卡片右侧展开，窄屏改到卡片上方（宽 326px），不超出窗口、不含糊截断。' },
   { id: 'ui-voice', category: 'ui', title: '输入坞 · 语音听写', body: '【结构】主输入坞与小方输入坞都有麦克风按钮；点击开始、再点结束，识别文本实时写入输入框，不自动发送；听写中显示波形胶囊与占位文案。\n【状态】录音态按钮蓝色呼吸环；错误区分无权限/无麦克风/无语言包/失败。\n【实现】桌面端由 Tauri 调用 Windows 本机 System.Speech 离线听写（DictationGrammar，自动匹配系统语言或 zh-CN 识别器），后端隐藏 PowerShell 进程，用 C# 托管 System.Speech 事件回调直接写 stdout（避免 PowerShell 后台线程脚本块失效），前端 110ms 轮询 READY / SPEECH / PARTIAL / FINAL / ERROR / END，partial 覆盖当前段、final 累积入文本，按光标/选区原位插入；无可用接口时浏览器环境回退 Web Speech，均不可用则明确提示。' },
   { id: 'ui-cards', category: 'ui', title: '主区 · 卡片与浮层', body: '【区块】工具调用卡、Ask 提问卡、文件卡、Diff 块、摘要卡、清单卡、Toast、命令面板、侧边查看器、无限画布。\n【样式】纯色表面 + 1px 描边 + 圆角 10–16；轻阴影只用于悬浮层；动效 120–320ms，进入用 translateY/opacity，支持 reduced-motion。\n【约束】内容长时内部滚动，不撑破主区；失败卡显示原因与重试入口。' },
@@ -170,10 +209,11 @@ export const LIBRARY: LibraryItem[] = [
   { id: 'feature-tools', category: 'feature', title: '工具所有权', body: '用户拥有全部工具开关与审批策略；enabled 决定是否下发与可调用，approval 为 inherit/allow/ask；被停用工具返回 blocked，不重试。' },
   { id: 'feature-todo', category: 'feature', title: '任务清单', body: '多步骤任务用 todo_write 维护清单，三项状态 done / in_progress / pending，渲染在会话顶部并随进展更新。' },
   { id: 'feature-harness', category: 'feature', title: 'Harness ID', body: '可填写，用于标识接入的 harness 实例/服务；留空则使用本地内置 harness。' },
-  { id: 'feature-thinking', category: 'feature', title: '思考双闸', body: 'token 上限与时长上限先到先停；被截断的会话保留已得结论摘要；实时显示已思考 token 与秒数。' },
+  { id: 'feature-thinking', category: 'feature', title: '思考档位', body: '档位真实生效：轻度直接给可靠结果；中比较 1–2 个思路；高至少 3 个不同方案择优并完整自检；极高至少 4 个视角含上限/稳健方案并对抗式自检；最高以成品上限优先、盘点能力走专业路径并打磨到无明显短板；Ultra 以惊叹成品为目标多轮迭代。官方 OpenAI/OpenRouter 端点同时映射真实 reasoning effort（其余端点由系统提示词与策略约束）；不截断思考 token、不设思考时长上限，用户可 Esc 叫停。' },
   { id: 'feature-queue', category: 'feature', title: '任务队列', body: '并发默认 1 最大 3；每项显示摘要、目标模型、状态、耗时；失败保留上下文可原地重试或换模型重试。' },
   { id: 'feature-attach', category: 'feature', title: '文件拖入', body: '单文件上限 1GB，单次 20 个；可执行文件只静态分析与文本读取，永不自动运行，卡片标「可执行文件，未运行」。' },
   { id: 'feature-engine', category: 'feature', title: '引擎 .eng', body: '引擎文件存放在应用目录 engines/；.eng 为 JSON：id、name、keywords、prompt、examples。用户描述命中关键词或场景时注入扩展提示词与示例代码；AI 可通过工具新增引擎并写到软件目录；设置里可关闭引擎。' },
+  { id: 'feature-plugins', category: 'feature', title: '插件 .plu', body: '插件存放在应用数据目录 plugins/，扩展名 .plu，内容为 JSON（format="fangcode-plugin"）。AI 修改 FangCode 自身统一用 plugin_save 生成插件，不直接改源代码；拖入 .plu 或写入目录后重启加载，按 priority 从高到低优先，冲突高优先级覆盖低优先级。patches 支持 layout/tokens/settings/icons/prompts/skills/toolPrefs/promptAppend；css 注入样式；js 启动时以 ctx 执行（app/workspace/toast/injectCss/registerTool/registerCommand/cleanup/log）。设置面板显示插件列表与启停开关，启停必须重启生效。' },
 
   // ---------- assets/ ----------
   { id: 'assets-source', category: 'assets', title: '素材必须有真实来源', body: '该找就联网搜，找不到就明说。禁止编造作者、来源链接、许可；禁止生成图片冒充作者作品。' },

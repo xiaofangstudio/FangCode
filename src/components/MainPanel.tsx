@@ -1,5 +1,6 @@
 // FangCode · 主区：会话流、思考状态、工具卡片、提问卡片、输入区
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useApp, uid } from '../core/store';
 import { sendMessage, stop, isRunning, resolveSkills, regenerate, deleteTurn, deleteMessage, rewindTo, insertQueueNow, sendWithInterrupt } from '../core/engine';
 import { DotField } from './DotField';
@@ -22,7 +23,7 @@ import { ToolCard } from './ToolCard';
 import { AskCard } from './AskCard';
 import { appConfirm } from './Dialogs';
 import { XiaofangPanel } from './XiaofangPanel';
-import { compactSessionMessages, effectiveContextTokens, sessionContextBudget } from '../core/context';
+import { compactSessionMessagesAI, effectiveContextTokens, sessionContextBudget } from '../core/context';
 import { startBestVoice, type VoiceStop } from '../core/voice';
 import { advanceDictationAnchor, anchorFromTextarea, composeDictation, joinSpoken, type CaretRange, type DictationAnchor } from '../core/dictation';
 
@@ -294,7 +295,31 @@ function UltraHeat({ active }: { active: boolean }) {
   return <canvas ref={ref} className="ultra-heat-canvas" aria-hidden="true" />;
 }
 
-export function Composer() {
+const CtxMeter = React.memo(function CtxMeter({ budget, trigger, onCompress }: { budget: number; trigger: number; onCompress: () => void }) {
+  const ctxUsed = useApp((s) => {
+    const sess = s.sessions.find((x) => x.id === s.activeSessionId);
+    return sess ? effectiveContextTokens(sess) : 0;
+  });
+  const ctxCompacted = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.contextCompactedCount ?? 0);
+  const ctxPct = Math.max(0, Math.min(999, Math.round((ctxUsed / Math.max(1, budget)) * 100)));
+  return (
+    <div
+      className={`ctx-meter ${ctxPct >= 100 ? 'over' : ctxPct >= 80 ? 'warn' : ''}`}
+      data-ui="ctx-meter"
+      role="button"
+      tabIndex={0}
+      onClick={() => void onCompress()}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void onCompress(); } }}
+      data-tip={`上下文已用约 ${ctxUsed.toLocaleString()} / ${budget.toLocaleString()} tok（${ctxPct}%）· 剩余约 ${Math.max(0, budget - ctxUsed).toLocaleString()} tok · 达到 ${trigger.toLocaleString()} tok（${Math.round((trigger / Math.max(1, budget)) * 100)}%）自动用 /compress 总结为一句话${ctxCompacted ? ` · 已压缩 ${ctxCompacted} 条旧消息` : ''} · 点击立即压缩`}
+      aria-label={`上下文占用 ${ctxPct}%，点击立即压缩`}
+    >
+      <span className="ctx-ring" style={{ ['--p' as any]: `${Math.min(100, ctxPct)}%` }} />
+      <span className="ctx-label">ctx {ctxPct}%</span>
+    </div>
+  );
+});
+
+function ComposerImpl() {
   const [text, setText] = useState('');
   const taRef = useRef<HTMLTextAreaElement>(null);
   const histRef = useRef<{ idx: number; draft: string }>({ idx: -1, draft: '' });
@@ -323,22 +348,25 @@ export function Composer() {
   const projectName = useApp((s) => s.project);
   const accessPermission = useApp((s) => s.settings.accessPermission);
   const ctxBudget = sessionContextBudget(settings);
-  const ctxUsed = useApp((s) => {
-    const sess = s.sessions.find((x) => x.id === s.activeSessionId);
-    return sess ? effectiveContextTokens(sess) : 0;
-  });
-  const ctxCompacted = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.contextCompactedCount ?? 0);
-  const ctxPct = Math.max(0, Math.min(999, Math.round((ctxUsed / Math.max(1, ctxBudget)) * 100)));
-  const compressNow = () => {
+  const ctxTrigger = Math.floor(ctxBudget * Math.min(0.95, Math.max(0.3, Number(settings.compressThreshold) || 0.8)));
+  const compressingRef = useRef(false);
+  const compressNow = async () => {
     if (isRunning()) { useApp.getState().toast('正在执行，先停止再压缩', 'warn'); return; }
+    if (compressingRef.current) return;
     const st = useApp.getState();
     const sess = st.sessions.find((x) => x.id === st.activeSessionId);
     if (!sess) return;
-    const r = compactSessionMessages(sess, st.settings, { force: true });
-    if (!r.changed) { st.toast('当前消息还少，无需压缩', 'info'); return; }
-    st.updateSession(sess.id, { contextSummary: r.summary, contextCompactedCount: r.compactedCount, contextCompactedAt: Date.now(), contextCompactedTokens: r.afterTokens });
-    st.pushAudit({ kind: 'session', actor: '用户', summary: `手动压缩上下文：${r.count} 条旧消息→摘要（约 ${r.beforeTokens}→${r.afterTokens} tok）` });
-    st.toast(`已压缩 ${r.count} 条旧消息，约省 ${Math.max(0, r.beforeTokens - r.afterTokens)} tok`, 'ok');
+    compressingRef.current = true;
+    try {
+      st.toast('正在执行 /compress：AI 正在把过往对话总结为一句话…', 'info');
+      const r = await compactSessionMessagesAI(sess, st.settings, { force: true, quiet: true });
+      if (!r.changed) { st.toast('当前消息还少，无需压缩', 'info'); return; }
+      st.updateSession(sess.id, { contextSummary: r.summary, contextCompactedCount: r.compactedCount, contextCompactedAt: Date.now(), contextCompactedTokens: r.afterTokens });
+      st.pushAudit({ kind: 'session', actor: '用户', summary: `手动 /compress${r.usedAI ? ' AI ' : ''}压缩上下文：${r.count} 条旧消息→一句话摘要（约 ${r.beforeTokens}→${r.afterTokens} tok）` });
+      st.toast(`已${r.usedAI ? '用 AI ' : '用本地规则'}把 ${r.count} 条旧消息总结为一句话：约 ${r.beforeTokens.toLocaleString()} → ${r.afterTokens.toLocaleString()} tok`, 'ok');
+    } finally {
+      compressingRef.current = false;
+    }
   };
   const [accessOpen, setAccessOpen] = useState(false);
   const accessRef = useRef<HTMLDivElement>(null);
@@ -375,6 +403,7 @@ export function Composer() {
     ['model', '切换模型', '', () => { setEffortOpen(true); window.setTimeout(() => window.dispatchEvent(new Event('fc:model-picker')), 80); }],
     ['settings', '打开设置', '', () => { const s = useApp.getState(); s.setPanel('settings'); s.setLayout({ leftVisible: true }); }],
     ['stop', '停止当前任务', 'Esc', () => stop()],
+    ['compress', '压缩上下文：AI 把过往对话自动总结为一句话', '', () => { void compressNow(); }],
   ];
   const slashList = slashMatch ? CMDS.filter(([id]) => id.startsWith(slashMatch[1].toLowerCase())) : [];
   const runCmd = (id: string, fn: () => void) => { setText(''); setSlashIdx(0); fn(); void id; };
@@ -389,8 +418,6 @@ export function Composer() {
       requestAnimationFrame(() => {
         const el = taRef.current; if (!el) return;
         el.focus(); el.setSelectionRange(t.length, t.length);
-        let fixed = 0; try { fixed = Number(localStorage.getItem('fangcode:input-h') || 0) || 0; } catch { /* ignore */ }
-        if (!fixed) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; }
       });
     };
     const focus = () => requestAnimationFrame(() => taRef.current?.focus());
@@ -402,8 +429,7 @@ export function Composer() {
   const TIERS = [['minimal', '轻度'], ['standard', '中'], ['deep', '高'], ['unlimited', '极高'], ['max', '最高'], ['ultra', 'Ultra']] as const;
   const tierIdx = Math.max(0, TIERS.findIndex((t) => t[0] === settings.thinkingTier));
   const setTier = (id: typeof TIERS[number][0]) => {
-    const token = id === 'minimal' ? 512 : id === 'standard' ? 2000 : id === 'deep' ? 8000 : 0;
-    useApp.getState().setSettings({ thinkingTier: id, thinkingTokenLimit: token, autoTier: false });
+    useApp.getState().setSettings({ thinkingTier: id, autoTier: false });
   };
   const isUltra = settings.thinkingTier === 'ultra';
   const effortPct = tierIdx / (TIERS.length - 1);
@@ -441,7 +467,9 @@ export function Composer() {
     const skillList = SKILLS.filter((k) => activeSkills.has(k.id));
   const totalCost = skillList.reduce((n, k) => n + k.tokenCost, 0);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [inputH, setInputH] = useState<number>(() => { try { return Number(localStorage.getItem('fangcode:input-h') || 0) || 0; } catch { return 0; } });
+  // 输入框高度：默认随内容自适应；只有手动拖过手柄才抬高下限（不跨重启持久化，避免旧固定高度卡住自动拉长）
+  const inputCap = () => Math.max(132, Math.min(360, Math.round(window.innerHeight * 0.42)));
+  const [inputH, setInputH] = useState<number>(0);
   const resizeRef = useRef<{ sy: number; sh: number } | null>(null);
   const [payloadOver, setPayloadOver] = useState(false);
   const [listening, setListening] = useState(false);
@@ -473,7 +501,30 @@ export function Composer() {
     window.addEventListener('keyup', onWinKeyUp);
     return () => window.removeEventListener('keyup', onWinKeyUp);
   }, []);
-  useEffect(() => { try { localStorage.setItem('fangcode:input-h', String(inputH)); } catch { /* ignore */ } }, [inputH]);
+  // 清掉旧版持久化的固定高度，避免历史拖拽值把输入框卡死在一行
+  useEffect(() => { try { localStorage.removeItem('fangcode:input-h'); } catch { /* ignore */ } }, []);
+
+  // 多行自适应拉长 + 到上限后内部滚动；拉长时对话区同步上移并贴住底部，避免最新文字被挡
+  useLayoutEffect(() => {
+    const el = taRef.current;
+    if (!el) return;
+    const conv = document.querySelector('.conv') as HTMLElement | null;
+    const wasNearBottom = !!conv && conv.scrollHeight - conv.scrollTop - conv.clientHeight < 120;
+    const cap = inputCap();
+    const floor = inputH > 0 ? Math.min(inputH, cap) : 28;
+    el.style.height = 'auto';
+    const contentH = Math.max(28, el.scrollHeight);
+    const next = Math.min(cap, Math.max(floor, contentH));
+    el.style.height = `${next}px`;
+    el.style.overflowY = contentH > next + 1 ? 'auto' : 'hidden';
+    if (conv && wasNearBottom) {
+      const raf = requestAnimationFrame(() => {
+        const c = document.querySelector('.conv') as HTMLElement | null;
+        if (c) c.scrollTop = c.scrollHeight;
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [text, inputH]);
 
   const gripDown = (e: React.PointerEvent) => {
     resizeRef.current = { sy: e.clientY, sh: inputH || taRef.current?.offsetHeight || 30 };
@@ -483,14 +534,11 @@ export function Composer() {
   const gripMove = (e: React.PointerEvent) => {
     const d = resizeRef.current;
     if (!d) return;
-    const h = Math.max(28, Math.min(Math.round(window.innerHeight * 0.55), d.sh + (d.sy - e.clientY)));
+    const h = Math.max(28, Math.min(inputCap(), d.sh + (d.sy - e.clientY)));
     setInputH(h);
   };
   const gripUp = () => { resizeRef.current = null; };
-  const resetInputH = () => {
-    setInputH(0);
-    requestAnimationFrame(() => { const el = taRef.current; if (el) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } });
-  };
+  const resetInputH = () => setInputH(0);
 
   const onComposerDragOver = (e: React.DragEvent) => {
     const types = Array.from(e.dataTransfer.types ?? []);
@@ -589,7 +637,6 @@ export function Composer() {
       if (!n) return;
       n.focus();
       n.setSelectionRange(pos, pos);
-      if (!inputH) { n.style.height = 'auto'; n.style.height = Math.min(360, n.scrollHeight) + 'px'; }
     });
   };
 
@@ -607,7 +654,6 @@ export function Composer() {
       el.focus();
       el.setSelectionRange(caret, caret);
       caretRef.current = { start: caret, end: caret };
-      if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; }
     };
     requestAnimationFrame(place);
   };
@@ -695,35 +741,6 @@ export function Composer() {
 
   return (
     <div className={`composer-wrap ${payloadOver ? 'drag-over' : ''}`} data-ui="composer" onDragOver={onComposerDragOver} onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) { e.stopPropagation(); setPayloadOver(false); } }} onDrop={(e) => void onComposerDrop(e)}>
-      {running && <div className="run-line" data-ui="run-line" aria-hidden="true"><span /></div>}
-      <div className="scope-bar" data-ui="scope-bar">
-        <div className="scope-tabs">
-          <button
-            type="button"
-            className={`scope-tab ${!workspaceRoot ? 'on' : ''}`}
-            data-ui="scope-this-pc"
-            data-tip="不绑定项目文件夹，直接在这台电脑上工作"
-            onClick={() => { if (workspaceRoot) leaveWorkspaceProject(); }}
-          >
-            <Icon name="monitor" size={14} /><span>此计算机</span>
-          </button>
-          <button
-            type="button"
-            className={`scope-tab ${workspaceRoot ? 'on' : ''}`}
-            data-ui="scope-pick-project"
-            data-tip={workspaceRoot ? `当前项目：${workspaceRoot} · 点击切换项目` : '选择一个项目文件夹作为工作区'}
-            onClick={() => void chooseProject()}
-          >
-            <Icon name="folder" size={14} /><span className="ellipsis scope-project-name">{workspaceRoot ? `项目 · ${projectName || baseName(workspaceRoot)}` : projBusy ? '选择中…' : '选择项目'}</span>
-          </button>
-          {workspaceRoot && (
-            <button type="button" className="scope-clear" data-ui="scope-clear" data-tip="退出项目，回到此计算机" aria-label="退出项目" onClick={() => leaveWorkspaceProject()}>
-              <Icon name="x" size={12} />
-            </button>
-          )}
-        </div>
-        {workspaceRoot && <span className="scope-path ellipsis" title={workspaceRoot}>{workspaceRoot}</span>}
-      </div>
       {mySchedules.length > 0 && (
         <div className="sched-strip" data-ui="schedule-strip">
           <span className="strip-label"><Icon name="clock" size={12} />定时</span>
@@ -806,7 +823,7 @@ export function Composer() {
             value={text}
             placeholder={running ? '正在执行… Enter 排队 · Alt+Enter 插队 · Esc 停止' : '给 FangCode 发消息…'}
             onPaste={(e) => { const files = Array.from(e.clipboardData?.files ?? []); if (files.length) { e.preventDefault(); void addFiles(files); } }}
-            onChange={(e) => { setText(e.target.value); setSlashIdx(0); setMentionIdx(0); const el = e.target; if (!inputH) { el.style.height = 'auto'; el.style.height = Math.min(360, el.scrollHeight) + 'px'; } const s = el.selectionStart ?? el.value.length; caretRef.current = { start: s, end: el.selectionEnd ?? s }; }}
+            onChange={(e) => { setText(e.target.value); setSlashIdx(0); setMentionIdx(0); const s = e.target.selectionStart ?? e.target.value.length; caretRef.current = { start: s, end: e.target.selectionEnd ?? s }; }}
             onFocus={(e) => { const el = e.currentTarget; const s = el.selectionStart ?? el.value.length; caretRef.current = { start: s, end: el.selectionEnd ?? s }; }}
             onSelect={rememberCaret}
             onKeyUp={(e) => {
@@ -890,7 +907,7 @@ export function Composer() {
             <div className="cx-effort" ref={effortRef}>
               <button className={`cx-pill effort-pill ${effortOpen ? 'open' : ''}`} onClick={() => setEffortOpen(!effortOpen)} data-tip="思考档位、模型与高速模式" data-ui="effort-btn">
                 <span>思考 · {TIERS[tierIdx][1]}</span>
-                {settings.fastMode && <span className="effort-fast-on" data-tip="高速模式已开启"><Icon name="zap" size={11} />2×</span>}
+                {settings.fastMode && <span className="effort-fast-on" data-tip="高速模式已开启"><Icon name="zap" size={11} />高速</span>}
                 <Icon name="chevron-down" size={11} className="cx-caret" />
               </button>
               {effortOpen && (
@@ -900,13 +917,13 @@ export function Composer() {
                       type="button"
                       className={`effort-fast-btn ${settings.fastMode ? 'on' : ''}`}
                       data-ui="fast-btn"
-                      data-tip={settings.fastMode ? '高速模式已开启：速度约 2×，用量增加 · 点击关闭' : '高速模式：速度约 2×，用量增加'}
+                      data-tip={settings.fastMode ? '高速模式已开启：OpenAI 官方 / OpenRouter 走真实加速线路，其余减少铺垫 · 点击关闭' : '高速模式：OpenAI 官方 / OpenRouter 走真实加速线路，其余减少铺垫'}
                       aria-label="高速模式"
                       aria-pressed={!!settings.fastMode}
                       onClick={() => {
                         const next = !settings.fastMode;
                         useApp.getState().setSettings({ fastMode: next });
-                        useApp.getState().toast(next ? '高速模式已开启：响应速度约 2×，用量按 2× 记录' : '高速模式已关闭', next ? 'ok' : 'info');
+                        useApp.getState().toast(next ? '高速模式已开启：官方端点走加速线路，用量按实际记录' : '高速模式已关闭', next ? 'ok' : 'info');
                       }}
                     >
                       <Icon name="zap" size={16} sw={1.9} />
@@ -1036,19 +1053,7 @@ export function Composer() {
                 </div>
               )}
             </div>
-            <div
-              className={`ctx-meter ${ctxPct >= 100 ? 'over' : ctxPct >= 80 ? 'warn' : ''}`}
-              data-ui="ctx-meter"
-              role="button"
-              tabIndex={0}
-              onClick={compressNow}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); compressNow(); } }}
-              data-tip={`上下文约 ${ctxUsed.toLocaleString()} / ${ctxBudget.toLocaleString()} tok（${ctxPct}%）· 超过 80% 自动压缩${ctxCompacted ? ` · 已压缩 ${ctxCompacted} 条旧消息` : ''} · 点击立即压缩`}
-              aria-label={`上下文占用 ${ctxPct}%，点击立即压缩`}
-            >
-              <span className="ctx-ring" style={{ ['--p' as any]: `${Math.min(100, ctxPct)}%` }} />
-              <span className="ctx-label">ctx {ctxPct}%</span>
-            </div>
+            <CtxMeter budget={ctxBudget} trigger={ctxTrigger} onCompress={() => void compressNow()} />
             <span className="grow" />
             {listening && (
               <span className="voice-live" data-ui="voice-live" aria-live="polite">
@@ -1057,7 +1062,7 @@ export function Composer() {
             )}
             {text.length > 0 && <span className="composer-count">{text.length}</span>}
             <button className="dock-icon" onClick={() => fileRef.current?.click()} data-tip="添加附件"><Icon name="paperclip" size={15} /></button>
-            <button className={`dock-icon voice-btn ${listening ? 'listening' : ''}`} onClick={voice} data-tip={listening ? '截断语音（仍会把最后一句识别完）' : '语音输入（长按空格也可以）'} data-ui="voice-btn" aria-label={listening ? '停止语音输入' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={15} /></button>
+            <button className={`dock-icon voice-btn ${listening ? 'listening' : ''}`} onClick={voice} data-tip={listening ? '停止听写' : '语音输入'} data-ui="voice-btn" aria-label={listening ? '停止语音输入' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={15} /></button>
             <button className={`dock-send ${running ? 'stop' : ''}`} onClick={() => (running ? stop() : submit())} disabled={!running && !text.trim() && !attachments.length} data-tip={running ? '停止（Esc）· 想排队按 Enter，Alt+Enter 插队' : '发送（Enter）'} data-ui="send-btn" aria-label={running ? '停止' : '发送'}>
               <Icon name={running ? 'stop' : 'send'} size={15} />
             </button>
@@ -1065,19 +1070,59 @@ export function Composer() {
           <input ref={fileRef} type="file" multiple style={{ display: 'none' }} onChange={(e) => { void addFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
         </div>
       </div>
+      <div className="scope-bar" data-ui="scope-bar">
+        <div className="scope-tabs">
+          <button
+            type="button"
+            className={`scope-tab ${!workspaceRoot ? 'on' : ''}`}
+            data-ui="scope-this-pc"
+            data-tip="不绑定项目文件夹，直接在这台电脑上工作"
+            onClick={() => { if (workspaceRoot) leaveWorkspaceProject(); }}
+          >
+            <Icon name="monitor" size={14} /><span>此计算机</span>
+          </button>
+          <button
+            type="button"
+            className={`scope-tab ${workspaceRoot ? 'on' : ''}`}
+            data-ui="scope-pick-project"
+            data-tip={workspaceRoot ? `当前项目：${workspaceRoot} · 点击切换项目` : '选择一个项目文件夹作为工作区'}
+            onClick={() => void chooseProject()}
+          >
+            <Icon name="folder" size={14} /><span className="ellipsis scope-project-name">{workspaceRoot ? `项目 · ${projectName || baseName(workspaceRoot)}` : projBusy ? '选择中…' : '选择项目'}</span>
+          </button>
+          {workspaceRoot && (
+            <button type="button" className="scope-new" data-ui="scope-new-session" data-tip="在此工作区新建对话" aria-label="在此工作区新建对话" onClick={() => { useApp.getState().newSession(); window.setTimeout(() => window.dispatchEvent(new Event('fc:composer-focus')), 60); }}>
+              <Icon name="plus" size={12} />
+            </button>
+          )}
+          {workspaceRoot && (
+            <button type="button" className="scope-clear" data-ui="scope-clear" data-tip="退出项目，回到此计算机" aria-label="退出项目" onClick={() => leaveWorkspaceProject()}>
+              <Icon name="x" size={12} />
+            </button>
+          )}
+        </div>
+        {workspaceRoot && <span className="scope-path ellipsis" title={workspaceRoot}>{workspaceRoot}</span>}
+      </div>
+      {/* 运行中扫光条：固定在输入坞最底部（作用域条下面、状态栏白线上面），常驻挂载做侧向滑入滑出 */}
+      <div className={`run-line ${running ? 'on' : ''}`} data-ui="run-line" aria-hidden="true"><span /></div>
       <input type="hidden" value={uid('')} readOnly />
     </div>
   );
 }
+const Composer = React.memo(ComposerImpl);
 
-function MessageView({ sessionId, msg, isLast, running, continuation }: { sessionId: string; msg: any; isLast: boolean; running: boolean; continuation?: boolean }) {
-  const variant = useApp((s) => s.settings.thinkingVariant);
-  const gateSec = useApp((s) => s.settings.thinkingTimeLimitSec);
-  const vaultFiles = useApp((s) => s.vaultFiles);
-  const activeModel = useApp((s) => s.activeModel);
-  const activeProviderId = useApp((s) => s.activeProviderId);
-  const providers = useApp((s) => s.providers);
-  const personaEnabled = useApp((s) => s.settings.personaEnabled);
+const UI_BOOT_TS = Date.now();
+const MessageView = React.memo(function MessageView({ sessionId, msg, isLast, running, continuation, openActivity, onToggleActivity }: { sessionId: string; msg: any; isLast: boolean; running: boolean; continuation?: boolean; openActivity?: string | null; onToggleActivity?: (key: string) => void }) {
+  // 启动/切会话时恢复的历史消息不播放入场动画：否则几十条消息同时提升合成层，启动瞬间多吃几百 MB 内存
+  const restored = !(isLast && running) && ((msg.createdAt ?? 0) < UI_BOOT_TS - 5000);
+  const { variant, vaultFiles, activeModel, activeProviderId, providers, personaEnabled } = useApp(useShallow((s) => ({
+    variant: s.settings.thinkingVariant,
+    vaultFiles: s.vaultFiles,
+    activeModel: s.activeModel,
+    activeProviderId: s.activeProviderId,
+    providers: s.providers,
+    personaEnabled: s.settings.personaEnabled,
+  })));
   // AI 人格开启：头像与名称跟随本条回复所用模型/API 的厂商；关闭：统一换成中性的小方头像
   const msgModel = msg.model ?? activeModel;
   const msgProviderId = msg.providerId ?? activeProviderId;
@@ -1105,7 +1150,7 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
   ].filter(Boolean).join('\n');
   if (msg.role === 'user') {
     return (
-      <div className="msg msg-user" data-ui="msg-user">
+      <div className={`msg msg-user${restored ? ' restored' : ''}`} data-ui="msg-user">
         <div className="row" style={{ gap: 6 }}>
           <span className="faint" style={{ fontSize: 11 }}>{new Date(msg.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
           <span className="faint" style={{ fontSize: 11 }}>你</span>
@@ -1124,7 +1169,7 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
   const streaming = isLast && running;
   const msgFiles = !streaming && msg.content ? extractFilePaths(msg.content, vaultFiles) : [];
   return (
-    <div className={`msg msg-assistant ${continuation ? 'continuation' : ''}`} data-ui="msg-assistant" data-tip={replyTip}>
+    <div className={`msg msg-assistant ${continuation ? 'continuation' : ''}${restored ? ' restored' : ''}`} data-ui="msg-assistant" data-tip={replyTip}>
       {!continuation && (
         <div className="msg-head">
           <span className="msg-avatar persona-avatar" data-ui="msg-persona-avatar" data-tip={personaEnabled ? `${vendorLabel} · 固定人格「${pack.name}」` : '中性小方头像 · AI 人格已关闭'}>
@@ -1146,14 +1191,17 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
         </div>
       )}
       {msg.thinking && msg.thinking.active && (
-        <div className="think"><ThinkingLive thinking={msg.thinking} variant={variant} gateSec={gateSec} vendor={vendor} /></div>
+        <div className="think"><ThinkingLive thinking={msg.thinking} variant={variant} vendor={vendor} open={openActivity === `think:${msg.id}`} onToggle={() => onToggleActivity?.(`think:${msg.id}`)} /></div>
       )}
-      {msg.thinking && !msg.thinking.active && !continuation && (
-        <ThinkingDone thinking={msg.thinking} variant={variant} gateSec={gateSec} />
+      {msg.thinking && !msg.thinking.active && (
+        <ThinkingDone thinking={msg.thinking} variant={variant} open={openActivity === `think:${msg.id}`} onToggle={() => onToggleActivity?.(`think:${msg.id}`)} />
       )}
       {msg.toolCalls?.length > 0 && (
         <div className="col" style={{ gap: 8 }}>
-          {msg.toolCalls.map((c: any) => <ToolCard key={c.id} call={c} />)}
+          {msg.toolCalls.map((c: any) => {
+            const key = `tool:${msg.id}:${c.id}`;
+            return <ToolCard key={c.id} call={c} open={openActivity === key} onToggle={() => onToggleActivity?.(key)} />;
+          })}
         </div>
       )}
       {msg.content && <Markdown text={msg.content} streaming={streaming && !msg.error} />}
@@ -1173,7 +1221,17 @@ function MessageView({ sessionId, msg, isLast, running, continuation }: { sessio
       )}
     </div>
   );
-}
+}, (prev, next) => {
+  if (prev.sessionId !== next.sessionId || prev.msg !== next.msg || prev.isLast !== next.isLast || prev.continuation !== next.continuation || prev.onToggleActivity !== next.onToggleActivity) return false;
+  // running 只影响流式中的最后一条和用户消息的操作按钮，历史助手消息不因运行态切换重渲染
+  if ((next.isLast || next.msg?.role === 'user') && prev.running !== next.running) return false;
+  // openActivity 是全局键（think:<id> / tool:<id>:<tid>），只比较与本条消息相关的折叠状态
+  const mine = (k: string | null | undefined, id: string): string | null => {
+    if (!k || !id) return null;
+    return k === `think:${id}` || k.startsWith(`tool:${id}:`) ? k : null;
+  };
+  return mine(prev.openActivity, prev.msg?.id) === mine(next.openActivity, next.msg?.id);
+});
 
 async function copyPlain(t: string): Promise<void> {
   if (!t) return;
@@ -1187,7 +1245,8 @@ async function copyPlain(t: string): Promise<void> {
 
 export function MainPanel() {
   const session = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId) ?? s.sessions[0]);
-  const running = useApp((s) => s.runningSessionId !== null);
+  const runningSessionId = useApp((s) => s.runningSessionId);
+  const running = runningSessionId !== null;
   const asks = useApp((s) => s.asks);
   const convRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -1195,6 +1254,9 @@ export function MainPanel() {
   const settings = useApp((s) => s.settings);
   const tokens = useApp((s) => s.tokens);
   const xiaofangOpen = useApp((s) => s.xiaofangOpen);
+  const [openActivity, setOpenActivity] = useState<string | null>(null);
+  const autoOpenedRef = useRef<string | null>(null);
+  const followRef = useRef(true);
 
   const lastUserTs = useMemo(() => {
     const u = [...session.messages].reverse().find((m) => m.role === 'user');
@@ -1203,23 +1265,86 @@ export function MainPanel() {
   const sessionAsks = asks.filter((a) => a.ts >= lastUserTs && a.ts > 0);
 
   const askKey = sessionAsks.map((a) => a.id).join(',');
-  // 首次进入某个会话必须落到底部，之后再按"是否贴近底部"决定是否跟随
-  const initedRef = useRef<string>('');
+  const lastMsg = session.messages[session.messages.length - 1];
+  const isRunningThis = running && runningSessionId === session.id;
+  // 当前真正在进行中的活动：正在思考的块 / 正在执行（或待执行）的工具卡
+  const liveActivity = useMemo(() => {
+    if (!isRunningThis) return null;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      const m = session.messages[i];
+      if (m.role !== 'assistant') continue;
+      if (m.thinking?.active) return `think:${m.id}`;
+      const tools = m.toolCalls ?? [];
+      const tRun = tools.find((t) => t.status === 'running');
+      if (tRun) return `tool:${m.id}:${tRun.id}`;
+      const tPending = tools.find((t) => t.status === 'pending');
+      if (tPending) return `tool:${m.id}:${tPending.id}`;
+    }
+    return null;
+  }, [session.messages, isRunningThis]);
+
+  // 新步骤出现时自动展开当前步骤；上一步自动收起，整个对话同一时间只保留一个展开框
+  useEffect(() => {
+    if (liveActivity) {
+      autoOpenedRef.current = liveActivity;
+      setOpenActivity((prev) => (prev === liveActivity ? prev : liveActivity));
+      return;
+    }
+    const autoKey = autoOpenedRef.current;
+    autoOpenedRef.current = null;
+    if (autoKey) setOpenActivity((prev) => (prev === autoKey ? null : prev));
+  }, [liveActivity]);
+
+  const toggleActivity = useCallback((key: string) => {
+    autoOpenedRef.current = null;
+    setOpenActivity((prev) => (prev === key ? null : key));
+  }, []);
+
+  const scrollConvToBottom = useCallback(() => {
+    const el = convRef.current;
+    if (!el) return;
+    const prev = el.style.scrollBehavior;
+    el.style.scrollBehavior = 'auto';
+    el.scrollTop = el.scrollHeight;
+    el.style.scrollBehavior = prev;
+  }, []);
+
+  // 会话切换：重置为跟随底部并立刻落底
+  useLayoutEffect(() => {
+    followRef.current = true;
+    autoOpenedRef.current = null;
+    setOpenActivity(null);
+    scrollConvToBottom();
+    const raf = requestAnimationFrame(() => scrollConvToBottom());
+    return () => cancelAnimationFrame(raf);
+  }, [session.id, scrollConvToBottom]);
+
+  // 贴底跟随：用户手动上滚则暂停，滚回底部自动恢复；内容/展开高度变化都跟随
   useEffect(() => {
     const el = convRef.current;
     if (!el) return;
-    const first = initedRef.current !== session.id;
-    initedRef.current = session.id;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 240;
-    const pendingAsk = sessionAsks.some((a) => a.status === 'pending');
-    if (!first && !nearBottom && !running && !pendingAsk) return;
-    // 等一帧布局稳定（提问卡/工具卡展开后高度会变），两次校准到底部
-    el.scrollTop = el.scrollHeight;
-    const raf = requestAnimationFrame(() => {
-      if (convRef.current) convRef.current.scrollTop = convRef.current.scrollHeight;
+    const onScroll = () => {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      followRef.current = dist <= 28;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const inner = el.querySelector('.conv-inner');
+    const ro = new ResizeObserver(() => {
+      if (followRef.current) scrollConvToBottom();
     });
-    return () => cancelAnimationFrame(raf);
-  }, [session.id, session.messages.length, session.messages[session.messages.length - 1]?.content?.length, session.messages[session.messages.length - 1]?.toolCalls?.length, running, askKey]);
+    if (inner) ro.observe(inner);
+    ro.observe(el);
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      ro.disconnect();
+    };
+  }, [session.id, scrollConvToBottom]);
+
+  // 发送新消息时强制回到底部继续跟随
+  useEffect(() => {
+    if (lastMsg?.role === 'user') followRef.current = true;
+    if (followRef.current) scrollConvToBottom();
+  }, [session.id, session.messages.length, lastMsg?.content?.length, lastMsg?.thinking?.text?.length, lastMsg?.toolCalls?.length, running, askKey, openActivity, scrollConvToBottom]);
 
   const drop = async (e: React.DragEvent) => {
     e.preventDefault(); setDragging(false);
@@ -1246,7 +1371,6 @@ export function MainPanel() {
     ['跑一下测试', 'terminal'],
   ];
   const lastAsstId = [...session.messages].reverse().find((m) => m.role === 'assistant')?.id;
-  const isRunningThis = running && useApp.getState().runningSessionId === session.id;
 
   if (xiaofangOpen) return <XiaofangPanel />;
 
@@ -1260,7 +1384,7 @@ export function MainPanel() {
             <div className={`ctx-summary-card ${ctxCardOpen ? 'open' : ''}`} data-ui="ctx-summary-card">
               <button className="ctx-summary-head" onClick={() => setCtxCardOpen((o) => !o)}>
                 <Icon name="layers" size={13} />
-                <span>上下文已压缩 · 前 {session.contextCompactedCount ?? 0} 条消息已归并为摘要{session.contextCompactedTokens ? ` · 约 ${session.contextCompactedTokens} tok` : ''}</span>
+                <span>上下文已压缩 · 前 {session.contextCompactedCount ?? 0} 条消息已由 /compress 总结为一句话{session.contextCompactedTokens ? ` · 约 ${session.contextCompactedTokens} tok` : ''}</span>
                 <em>{ctxCardOpen ? '收起' : '查看摘要'}</em>
                 <Icon name="chevron-down" size={12} />
               </button>
@@ -1294,7 +1418,7 @@ export function MainPanel() {
             </div>
           )}
           {session.messages.map((m, i) => (
-            <MessageView key={m.id} sessionId={session.id} msg={m} isLast={m.id === lastAsstId} running={isRunningThis} continuation={i > 0 && session.messages[i - 1].role === 'assistant' && m.role === 'assistant'} />
+            <MessageView key={m.id} sessionId={session.id} msg={m} isLast={m.id === lastAsstId} running={isRunningThis} continuation={i > 0 && session.messages[i - 1].role === 'assistant' && m.role === 'assistant'} openActivity={openActivity} onToggleActivity={toggleActivity} />
           ))}
           {sessionAsks.map((a) => <AskCard key={a.id} ask={a} />)}
         </div>

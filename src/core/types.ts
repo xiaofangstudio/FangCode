@@ -51,6 +51,8 @@ export interface Session {
   id: string;
   title: string;
   project: string;
+  /** 该会话绑定的工作区根目录；切换会话时恢复到对应工作区 */
+  workspaceRoot?: string;
   createdAt: number;
   updatedAt: number;
   messages: Message[];
@@ -184,8 +186,6 @@ export interface Settings {
   introspectLevel: 'readonly' | 'propose' | 'direct';
   selfModPermission: 'readonly' | 'propose' | 'direct';
   thinkingTier: 'minimal' | 'standard' | 'deep' | 'unlimited' | 'max' | 'ultra';
-  thinkingTokenLimit: number;
-  thinkingTimeLimitSec: number;
   autoTier: boolean;
   thinkingVariant: 'claude' | 'codex' | 'star' | 'dots' | 'wave' | 'breath' | 'ring';
   motionLevel: 'full' | 'lite' | 'off';
@@ -217,6 +217,16 @@ export interface Settings {
   maxAttachGB: number;
   textMaxMB: number;
   logVerbose: boolean;
+  /** 保存位置：Agent 记忆与缓存目录（留空 = 应用数据目录/agent） */
+  agentMemoryDir?: string;
+  /** 保存位置：提示词目录（留空 = 应用数据目录/prompts） */
+  promptDir?: string;
+  /** 默认工作区：产物默认写入这里，手动切换工作区后以当前选中工作区为准 */
+  defaultWorkspace?: string;
+  /** 手机端远程连接：Cloudflare 中继地址、配对房间码（对话始终保存在本机） */
+  remoteEnabled?: boolean;
+  remoteUrl?: string;
+  remoteRoom?: string;
 }
 
 export interface QueueTask {

@@ -25,9 +25,12 @@ import { ConnectorsSection } from './ConnectorsSection';
 import { A2APanel } from './A2APanel';
 import { ToolsPanel } from './ToolsPanel';
 import { StudioPanel } from './StudioPanel';
+import { TerminalPanel } from './TerminalPanel';
 
 function SessionsPanel() {
-  const sessions = useApp((s) => s.sessions);
+  // 只订阅会改变会话列表展示的字段摘要：流式输出只改消息与 updatedAt，不再让整个会话列表每帧重排重绘
+  const listKey = useApp((s) => s.sessions.map((x) => `${x.id}\u0001${x.title}\u0001${x.pinned ? 1 : 0}\u0001${x.project}\u0001${s.runningSessionId === x.id ? 0 : x.updatedAt}`).join('\u0002'));
+  const sessions = useMemo(() => useApp.getState().sessions, [listKey]);
   const activeId = useApp((s) => s.activeSessionId);
   const project = useApp((s) => s.project);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -306,7 +309,7 @@ function ModelsPanel() {
         {balance.detail && <div className="faint prov-detail" data-tip={balance.detail}>{balance.detail}</div>}
         <div className="row" style={{ marginTop: 8 }}>
           <button className="btn small" onClick={() => void refreshBalance()} data-ui="refresh-balance"><Icon name="refresh" size={12} />刷新余额</button>
-          {fastMode && <span className="tag signal fast-on-tag"><Icon name="zap" size={10} />高速 ×2</span>}
+          {fastMode && <span className="tag signal fast-on-tag"><Icon name="zap" size={10} />高速</span>}
         </div>
       </div>
 
@@ -599,7 +602,7 @@ export function LeftPanel() {
   const fsOn = useApp((s) => s.fsOn);
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [panel]);
-  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格', mcp: 'MCP 服务', git: 'Git 提交树', xiaofang: '小方', a2a: 'A2A 协作', tools: '工具所有权', studio: '创作工作台' };
+  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格', mcp: 'MCP 服务', git: 'Git 提交树', xiaofang: '小方', a2a: 'A2A 协作', tools: '工具所有权', studio: '创作工作台', terminal: '终端' };
   const onCloseFullscreen = closeFullscreenFlow;
   return (
     <>
@@ -611,7 +614,7 @@ export function LeftPanel() {
       )}
       {panel !== 'sessions' && (
         <div className="panel-head" data-ui="left-panel-head">
-          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets', mcp: 'terminal2', git: 'git-branch', xiaofang: 'circle-dot', a2a: 'globe', tools: 'shield', studio: 'palette' }[panel]} size={15} />
+          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets', mcp: 'terminal2', git: 'git-branch', xiaofang: 'circle-dot', a2a: 'globe', tools: 'shield', studio: 'palette', terminal: 'terminal2' }[panel]} size={15} />
           <span className="grow">{titles[panel]}</span>
           <button className="btn small ghost" onClick={() => useApp.getState().setPanel('sessions')} data-tip="回到会话列表"><Icon name="x" size={13} /></button>
         </div>
@@ -632,6 +635,7 @@ export function LeftPanel() {
         {panel === 'a2a' && <A2APanel />}
         {panel === 'tools' && <ToolsPanel />}
         {panel === 'studio' && <StudioPanel />}
+        {panel === 'terminal' && <TerminalPanel />}
       </div>
     </>
   );

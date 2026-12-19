@@ -1,0 +1,13 @@
+{
+  "appId": "studio.xiaofang.fangcode",
+  "appName": "FangCode",
+  "webDir": "../server/public",
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "SplashScreen": { "launchShowDuration": 0 }
+  }
+}

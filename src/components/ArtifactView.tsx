@@ -6,6 +6,10 @@ import { Markdown } from './Markdown';
 import { Icon } from './Icon';
 
 const PALETTE = ['#4a98f0', '#00b8a9', '#f5a623', '#ef6f6c', '#8b7cf6', '#2bb3e0', '#7ac74f', '#e67e22'];
+// 上次会话恢复出来的重型 HTML 预览（WebGL/Canvas/大脚本）默认休眠，点击后再真正挂 iframe，避免开机白吃几百 MB
+const APP_OPEN_TS = Date.now();
+const WOKEN_HEAVY = new Set<string>();
+const isHeavyHtml = (content: string) => content.length > 28000 || /<canvas|webgl|three(?:\.min)?\.js|requestAnimationFrame|ShaderMaterial/i.test(content);
 const niceMax = (v: number) => {
   if (v <= 0) return 1;
   const exp = Math.pow(10, Math.floor(Math.log10(v)));
@@ -156,8 +160,19 @@ function TableView({ rows }: { rows: string[][] }) {
 
 export function ArtifactView({ artifact, compact = false }: { artifact: ArtifactItem; compact?: boolean }) {
   const [tab, setTab] = useState<'preview' | 'source'>('preview');
+  const [, wakeTick] = useState(0);
   const content = artifact.content ?? '';
   const kind = artifact.kind;
+  const heavyRestored = kind === 'html' && artifact.ts < APP_OPEN_TS - 1000 && isHeavyHtml(content) && !WOKEN_HEAVY.has(artifact.id);
+  const wakeHeavy = () => { WOKEN_HEAVY.add(artifact.id); wakeTick((x) => x + 1); };
+  const sleepBox = (
+    <div className="v-empty art-sleep" data-ui="artifact-sleep">
+      <Icon name="layers" size={22} />
+      <p>{artifact.title}</p>
+      <small>已休眠，未占用运行内存</small>
+      <button className="btn small primary" data-ui="artifact-wake" onClick={wakeHeavy}>加载预览</button>
+    </div>
+  );
 
   const chart = useMemo(() => {
     if (kind !== 'chart') return null;
@@ -169,6 +184,7 @@ export function ArtifactView({ artifact, compact = false }: { artifact: Artifact
     return (
       <div className="art-premium" data-ui="artifact-preview">
         {kind === 'chart' && chart ? <ChartView spec={chart} /> : kind === 'markdown' ? <div className="art-md"><Markdown text={content} /></div>
+          : heavyRestored ? sleepBox
           : kind === 'html' || kind === 'svg' ? <iframe className="art-html" sandbox="allow-scripts" srcDoc={kind === 'svg' ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;background:#fff">${content}</body></html>` : content} title={artifact.title} />
             : kind === 'table' || kind === 'csv' ? <TableView rows={rows} /> : kind === 'image' ? <img className="preview-img" src={content} alt={artifact.title} /> : <pre className="tool-io">{content.slice(0, 4000)}</pre>}
       </div>
@@ -203,6 +219,7 @@ export function ArtifactView({ artifact, compact = false }: { artifact: Artifact
               {chart.series.length > 1 && <div className="chart-series-legend">{chart.series.map((s, i) => <span key={i}><i style={{ background: PALETTE[i % PALETTE.length] }} />{s.name}</span>)}</div>}
             </div>
           ) : kind === 'markdown' ? <div className="art-md"><Markdown text={content} /></div>
+            : heavyRestored ? sleepBox
             : kind === 'html' || kind === 'svg' ? <iframe className="art-html" sandbox="allow-scripts" srcDoc={svgDoc} title={artifact.title} />
               : kind === 'table' || kind === 'csv' ? <TableView rows={rows} />
                 : kind === 'image' ? <div className="v-image"><img className="v-img" src={content} alt={artifact.title} /></div>

@@ -5,7 +5,7 @@ import type {
   QueueTask, ScheduledTask, SelfModSnapshot, Session, Settings, TokenSet, ToolRecord,
 } from './types';
 import { PROVIDER_PRESETS, CATALOG_SNAPSHOT_DATE } from './catalog';
-import { nativeMirrorSave } from './native';
+import { nativeMirrorSave, nativeSaveAppFile } from './native';
 
 export const DEFAULT_TOKENS: TokenSet = {
   g000: '#0e1114', g050: '#1b2026', g100: '#2b333b', g200: '#3f4851', g300: '#5b6670',
@@ -22,10 +22,10 @@ export const DEFAULT_LAYOUT: LayoutState = {
 
 export const DEFAULT_SETTINGS: Settings = {
   harnessId: '',
-  temperature: 0.7, topP: 0.95, maxContext: 64000, compressThreshold: 0.8,
+  temperature: 0.7, topP: 0.95, maxContext: 262144, compressThreshold: 0.8,
   toolTimeout: 15000, retryMax: 2, concurrency: 1, streamFps: 60,
   logLevel: 'info', introspectLevel: 'propose', selfModPermission: 'propose',
-  thinkingTier: 'standard', thinkingTokenLimit: 2000, thinkingTimeLimitSec: 60, autoTier: true,
+  thinkingTier: 'standard', autoTier: true,
   thinkingVariant: 'claude', motionLevel: 'full', fullscreenLaunch: false,
   subAgentMaxAlive: 3, subAgentMaxTotal: 12, subAgentDepth: 1, subAgentBudgetPct: 25,
   multiRunN: 2, clusterMax: 500, clusterActivePerTurn: 12, clusterCrossVendor: 'ask',
@@ -37,6 +37,8 @@ export const DEFAULT_SETTINGS: Settings = {
   personaEnabled: true, personaStrength: 'medium', personaVendor: 'custom', personaImport: null,
   cheapMode: false, heatmapGranularity: 'day', voiceLocalOnly: true,
   maxAttachCount: 20, maxAttachGB: 2, textMaxMB: 32, logVerbose: false,
+  agentMemoryDir: '', promptDir: '', defaultWorkspace: '',
+  remoteEnabled: false, remoteUrl: '', remoteRoom: '',
 };
 
 export interface ToastItem { id: string; msg: string; type: 'info' | 'ok' | 'warn' | 'error'; out?: boolean }
@@ -97,7 +99,7 @@ export interface AppState {
   subAgents: SubAgentView[];
   attachments: Attachment[];
   runningSessionId: string | null;
-  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets' | 'mcp' | 'git' | 'xiaofang' | 'a2a' | 'tools' | 'studio';
+  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets' | 'mcp' | 'git' | 'xiaofang' | 'a2a' | 'tools' | 'studio' | 'terminal';
   /** 主区当前是否展示「小方」总 Agent 对话（小方是对话，不是侧边栏面板） */
   xiaofangOpen: boolean;
   setXiaofangOpen: (v: boolean) => void;
@@ -219,6 +221,46 @@ const MODEL_MIGRATE: Record<string, string> = {
 const initialSessionId = saved.activeSessionId && saved.sessions?.some((s: Session) => s.id === saved.activeSessionId)
   ? saved.activeSessionId : (saved.sessions?.[0]?.id ?? nowId());
 
+// 旧版思考闸已取消：历史消息里残留的 token/时长截断标记只清理展示，不丢思考正文
+const cleanOldSessionGates = (list: Session[]): Session[] => list.map((sess) => ({
+  ...sess,
+  messages: (sess.messages ?? []).map((m) => {
+    const t = m.thinking;
+    if (!t || (t.truncatedBy !== 'token' && t.truncatedBy !== 'time')) return m;
+    return {
+      ...m,
+      thinking: {
+        ...t,
+        truncatedBy: null,
+        summary: (t.summary ?? '').replace(/\n?（因(?:思考 token 上限|思考时长上限|超时)截断，已保留上述已得结论摘要）/g, ''),
+      },
+    };
+  }),
+}));
+
+const rawSavedMax = Number(saved.settings?.maxContext) || 0;
+const initSettings: Settings = {
+  ...DEFAULT_SETTINGS, ...(saved.settings ?? {}),
+  // 旧版默认 64k（甚至被 12k 硬帽卡住）太小；精确命中旧默认 64000 时一次性升到 256k，其余用户/模型设置保留
+  maxContext: rawSavedMax === 64000 ? 262144 : rawSavedMax > 0 ? Math.min(1_000_000, Math.max(4096, rawSavedMax)) : 262144,
+  // 旧版集群上限（≤16）一次性升到 500；保留用户主动设过的更大值
+  clusterMax: saved.settings?.clusterMax && saved.settings.clusterMax > 16 ? Math.min(500, saved.settings.clusterMax) : 500,
+  clusterCrossVendor: saved.settings?.clusterCrossVendor === 'allow-all' ? 'allow-all' : 'ask',
+  accessPermission: (['readonly', 'ask', 'full'] as string[]).includes(saved.settings?.accessPermission as string) ? (saved.settings!.accessPermission as 'readonly' | 'ask' | 'full') : 'ask',
+  // 旧默认思考动画 codex 升级为 Claude Code 桌面端同款（用户主动选过的其它变体保留）
+  thinkingVariant: (!saved.settings?.thinkingVariant || saved.settings.thinkingVariant === 'codex') ? 'claude' : saved.settings.thinkingVariant,
+};
+const pathBase = (p: string): string => {
+  const clean = String(p || '').replace(/[\\/]+$/, '');
+  return clean.split(/[\\/]/).filter(Boolean).pop() || clean || p;
+};
+const initDefaultWs = String(initSettings.defaultWorkspace || '').trim();
+const usingDefaultWs = !saved.workspaceRoot && saved.project !== '此计算机' && !!initDefaultWs;
+const initWorkspaceRoot = saved.workspaceRoot ?? (usingDefaultWs ? initDefaultWs : '');
+const initProject = usingDefaultWs ? pathBase(initDefaultWs) : (saved.project ?? '默认项目');
+const initSessions: Session[] = (saved.sessions?.length ? cleanOldSessionGates(saved.sessions) : [{ id: initialSessionId, title: '新会话', project: '默认项目', createdAt: Date.now(), updatedAt: Date.now(), messages: [] }])
+  .map((x) => x.id === initialSessionId && usingDefaultWs ? { ...x, project: initProject, workspaceRoot: initDefaultWs } : x);
+
 export const useApp = create<AppState>((set, get) => ({
   opencodeModels: [],
   opencodeAt: 0,
@@ -236,15 +278,7 @@ export const useApp = create<AppState>((set, get) => ({
   iconOverrides: saved.iconOverrides ?? {},
   promptOverrides: saved.promptOverrides ?? {},
   appearanceName: saved.appearanceName ?? '默认 · 扁平',
-  settings: {
-    ...DEFAULT_SETTINGS, ...(saved.settings ?? {}),
-    // 旧版集群上限（≤16）一次性升到 500；保留用户主动设过的更大值
-    clusterMax: saved.settings?.clusterMax && saved.settings.clusterMax > 16 ? Math.min(500, saved.settings.clusterMax) : 500,
-    clusterCrossVendor: saved.settings?.clusterCrossVendor === 'allow-all' ? 'allow-all' : 'ask',
-    accessPermission: (['readonly', 'ask', 'full'] as string[]).includes(saved.settings?.accessPermission as string) ? (saved.settings!.accessPermission as 'readonly' | 'ask' | 'full') : 'ask',
-    // 旧默认思考动画 codex 升级为 Claude Code 桌面端同款（用户主动选过的其它变体保留）
-    thinkingVariant: (!saved.settings?.thinkingVariant || saved.settings.thinkingVariant === 'codex') ? 'claude' : saved.settings.thinkingVariant,
-  },
+  settings: initSettings,
   providers: saved.providers?.length ? saved.providers : defaultProviders(),
   activeProviderId: saved.activeProviderId ?? 'mock',
   activeModel: MODEL_MIGRATE[saved.activeModel ?? ''] ?? saved.activeModel ?? 'mock-fang',
@@ -253,10 +287,10 @@ export const useApp = create<AppState>((set, get) => ({
   freeModels: saved.freeModels ?? [],
   freeState: { state: 'idle' },
   catalogSnapshotAt: saved.catalogSnapshotAt && saved.catalogSnapshotAt >= CATALOG_SNAPSHOT_DATE ? saved.catalogSnapshotAt : CATALOG_SNAPSHOT_DATE,
-  sessions: saved.sessions?.length ? saved.sessions : [{ id: initialSessionId, title: '新会话', project: '默认项目', createdAt: Date.now(), updatedAt: Date.now(), messages: [] }],
+  sessions: initSessions,
   activeSessionId: initialSessionId,
-  project: saved.project ?? '默认项目',
-  workspaceRoot: saved.workspaceRoot ?? '',
+  project: initProject,
+  workspaceRoot: initWorkspaceRoot,
   vaultFiles: saved.vaultFiles ?? SEED_VAULT,
   skillGlobal: saved.skillGlobal ?? {},
   skillProject: saved.skillProject ?? {},
@@ -315,29 +349,51 @@ export const useApp = create<AppState>((set, get) => ({
   pushAudit: (e) => set((s) => ({ audit: [...s.audit.slice(-1999), { id: uid('au_'), ts: e.ts ?? Date.now(), ...e }] })),
   newSession: (title = '新会话') => {
     const id = nowId();
+    const st = get();
+    // 产物默认写入默认工作区；手动切换过工作区时，新对话绑定当前选中的工作区
+    const ws = st.workspaceRoot || (st.project !== '此计算机' ? String(st.settings.defaultWorkspace || '') : '');
+    const proj = ws ? pathBase(ws) : st.project;
     set((s) => ({
-      sessions: [{ id, title, project: s.project, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }, ...s.sessions],
+      sessions: [{ id, title, project: proj, workspaceRoot: ws || undefined, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }, ...s.sessions],
       activeSessionId: id, activePanel: 'sessions', xiaofangOpen: false,
+      project: proj, workspaceRoot: ws,
     }));
+    if (ws && ws !== st.workspaceRoot) void import('./project').then((m) => m.syncWorkspaceFiles(ws)).catch(() => {});
     return id;
   },
-  selectSession: (id) => set((s) => {
-    const next = s.sessions.find((x) => x.id === id);
-    if (!next) return { activeSessionId: id, activePanel: 'sessions' };
-    const projectChanged = next.project !== s.project;
-    return { activeSessionId: id, activePanel: 'sessions', xiaofangOpen: false, project: next.project, workspaceRoot: projectChanged ? '' : s.workspaceRoot };
-  }),
+  selectSession: (id) => {
+    const st = get();
+    const next = st.sessions.find((x) => x.id === id);
+    if (!next) { set({ activeSessionId: id, activePanel: 'sessions' }); return; }
+    const defaultWs = String(st.settings.defaultWorkspace || '');
+    const ws = next.workspaceRoot !== undefined
+      ? next.workspaceRoot
+      : next.project === '此计算机'
+        ? ''
+        : next.project === st.project
+          ? st.workspaceRoot
+          : (defaultWs && next.project === pathBase(defaultWs) ? defaultWs : '');
+    set({ activeSessionId: id, activePanel: 'sessions', xiaofangOpen: false, project: next.project, workspaceRoot: ws });
+    if (ws && ws !== st.workspaceRoot) void import('./project').then((m) => m.syncWorkspaceFiles(ws)).catch(() => {});
+  },
   togglePinSession: (id) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, pinned: !x.pinned } : x) })),
   renameSession: (id, title) => set((s) => ({ sessions: s.sessions.map((x) => x.id === id ? { ...x, title } : x) })),
   deleteSession: (id) => set((s) => {
     const rest = s.sessions.filter((x) => x.id !== id);
-    const sessions = rest.length ? rest : [{ id: nowId(), title: '新会话', project: s.project, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }];
+    const sessions = rest.length ? rest : [{ id: nowId(), title: '新会话', project: s.project, workspaceRoot: s.workspaceRoot || undefined, createdAt: Date.now(), updatedAt: Date.now(), messages: [] }];
     let activeSessionId = s.activeSessionId;
     let project = s.project;
     let workspaceRoot = s.workspaceRoot;
     if (s.activeSessionId === id) {
       activeSessionId = sessions[0].id;
-      if (sessions[0].project !== project) { project = sessions[0].project; workspaceRoot = ''; }
+      project = sessions[0].project;
+      workspaceRoot = sessions[0].workspaceRoot !== undefined
+        ? sessions[0].workspaceRoot
+        : sessions[0].project === '此计算机'
+          ? ''
+          : sessions[0].project === s.project
+            ? s.workspaceRoot
+            : String(s.settings.defaultWorkspace || '');
     }
     return { sessions, activeSessionId, project, workspaceRoot };
   }),
@@ -392,26 +448,119 @@ export const useApp = create<AppState>((set, get) => ({
 }));
 
 // ---------- 持久化（本地，无遥测） ----------
+// 大历史会话下 JSON.stringify + localStorage.setItem 会同步阻塞主线程数百毫秒；
+// 统一改到浏览器空闲时段执行，且 Agent 运行/流式输出期间完全不落盘，等跑完再存。
+const SAVE_DEBOUNCE_MS = 550;
+const IDLE_TIMEOUT_MS = 2500;
+const USER_STORAGE_MIN_GAP_MS = 15000;
 let saveTimer: number | undefined;
+let userStorageTimer: number | undefined;
+let userStorageDeferTimer: number | undefined;
+let lastUserStorageAt = 0;
+let lastSavedRefs: unknown[] | null = null;
+
+function whenIdle(fn: () => void, timeout = IDLE_TIMEOUT_MS): void {
+  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+  if (typeof ric === 'function') ric(() => fn(), { timeout });
+  else window.setTimeout(fn, 50);
+}
+
+function persistRefs(s: ReturnType<typeof useApp.getState>): unknown[] {
+  return [
+    s.layout, s.tokens, s.iconOverrides, s.promptOverrides, s.appearanceName, s.settings, s.providers,
+    s.activeProviderId, s.activeModel, s.imageModels, s.activeImageModelId, s.freeModels, s.catalogSnapshotAt,
+    s.sessions, s.activeSessionId, s.project, s.workspaceRoot, s.vaultFiles,
+    s.skillGlobal, s.skillProject, s.skillSession, s.queue, s.schedules, s.audit, s.snapshots,
+    s.toolRecords, s.asks, s.agents, s.artifacts, s.toolPrefs, s.a2aTasks, s.a2aMessages,
+  ];
+}
+
+function sameRefs(a: unknown[], b: unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function mirrorUserStorage(): void {
+  window.clearTimeout(userStorageTimer);
+  window.clearTimeout(userStorageDeferTimer);
+  const now = Date.now();
+  const wait = Math.max(5000, USER_STORAGE_MIN_GAP_MS - (now - lastUserStorageAt));
+  userStorageDeferTimer = window.setTimeout(() => {
+    const s0 = useApp.getState();
+    if (!s0.booted || s0.runningSessionId !== null) return;
+    whenIdle(() => {
+      const cur = useApp.getState();
+      if (!cur.booted || cur.runningSessionId !== null) return;
+      lastUserStorageAt = Date.now();
+      const savedAt = Date.now();
+      // 大块 sessions 单独一次空闲任务，cache/prompts 小块隔一个空闲时段再写，避免同一帧卡住
+      void nativeSaveAppFile('agent', String(cur.settings.agentMemoryDir || ''), 'memory', JSON.stringify({
+        version: 1, savedAt, sessions: cur.sessions, audit: cur.audit.slice(-800), artifacts: cur.artifacts,
+      }));
+      window.setTimeout(() => {
+        whenIdle(() => {
+          const c = useApp.getState();
+          void nativeSaveAppFile('agent', String(c.settings.agentMemoryDir || ''), 'cache', JSON.stringify({
+            version: 1, savedAt, freeModels: c.freeModels, opencodeModels: c.opencodeModels, opencodeAt: c.opencodeAt, catalogSnapshotAt: c.catalogSnapshotAt,
+          }));
+          void nativeSaveAppFile('prompt', String(c.settings.promptDir || ''), 'prompts', JSON.stringify({
+            version: 1, savedAt, overrides: c.promptOverrides,
+          }));
+        });
+      }, 800);
+    }, 4000);
+  }, wait);
+}
+
 useApp.subscribe((s) => {
   if (!s.booted) return;
+  // 运行中的高频状态更新（流式 token、工具轮询）不触发同步落盘；等 runningSessionId 变回 null 时的那次订阅再排期
+  if (s.runningSessionId !== null) {
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+    return;
+  }
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    try {
-      const data = {
-        layout: s.layout, tokens: s.tokens, iconOverrides: s.iconOverrides, promptOverrides: s.promptOverrides, appearanceName: s.appearanceName,
-        settings: s.settings, providers: s.providers, activeProviderId: s.activeProviderId, activeModel: s.activeModel,
-        imageModels: s.imageModels, activeImageModelId: s.activeImageModelId,
-        freeModels: s.freeModels, catalogSnapshotAt: s.catalogSnapshotAt,
-        sessions: s.sessions, activeSessionId: s.activeSessionId, project: s.project, workspaceRoot: s.workspaceRoot, vaultFiles: s.vaultFiles,
-        skillGlobal: s.skillGlobal, skillProject: s.skillProject, skillSession: s.skillSession,
-        queue: s.queue, schedules: s.schedules, audit: s.audit.slice(-800), snapshots: s.snapshots, toolRecords: s.toolRecords.slice(-300),
-        asks: s.asks.slice(-100), agents: s.agents, artifacts: s.artifacts, toolPrefs: s.toolPrefs, a2aTasks: s.a2aTasks.slice(0, 120), a2aMessages: s.a2aMessages.slice(-200),
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      nativeMirrorSave(data);
-    } catch { /* 配额满时静默跳过持久化，不阻塞交互 */ }
-  }, 300);
+    saveTimer = undefined;
+    const cur = useApp.getState();
+    if (!cur.booted || cur.runningSessionId !== null) return;
+    const refs = persistRefs(cur);
+    if (lastSavedRefs && sameRefs(lastSavedRefs, refs)) return;
+    whenIdle(() => {
+      const c = useApp.getState();
+      if (!c.booted || c.runningSessionId !== null) return;
+      const nowRefs = persistRefs(c);
+      if (lastSavedRefs && sameRefs(lastSavedRefs, nowRefs)) return;
+      try {
+        const data = {
+          layout: c.layout, tokens: c.tokens, iconOverrides: c.iconOverrides, promptOverrides: c.promptOverrides, appearanceName: c.appearanceName,
+          settings: c.settings, providers: c.providers, activeProviderId: c.activeProviderId, activeModel: c.activeModel,
+          imageModels: c.imageModels, activeImageModelId: c.activeImageModelId,
+          freeModels: c.freeModels, catalogSnapshotAt: c.catalogSnapshotAt,
+          sessions: c.sessions, activeSessionId: c.activeSessionId, project: c.project, workspaceRoot: c.workspaceRoot, vaultFiles: c.vaultFiles,
+          skillGlobal: c.skillGlobal, skillProject: c.skillProject, skillSession: c.skillSession,
+          queue: c.queue, schedules: c.schedules, audit: c.audit.slice(-800), snapshots: c.snapshots, toolRecords: c.toolRecords.slice(-300),
+          asks: c.asks.slice(-100), agents: c.agents, artifacts: c.artifacts, toolPrefs: c.toolPrefs, a2aTasks: c.a2aTasks.slice(0, 120), a2aMessages: c.a2aMessages.slice(-200),
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        lastSavedRefs = nowRefs;
+        // SQLite 镜像和用户目录镜像各自延后到独立空闲时段，不和主 localStorage 写入挤在一起
+        window.setTimeout(() => {
+          whenIdle(() => {
+            const st = useApp.getState();
+            if (st.runningSessionId !== null) return;
+            nativeMirrorSave(data);
+          }, 4000);
+        }, 1200);
+        mirrorUserStorage();
+      } catch (err) {
+        // 配额满时保留上次成功记录，下次状态变化再尝试
+        void err;
+      }
+    });
+  }, SAVE_DEBOUNCE_MS);
 });
 
 export function activeSession(): Session {

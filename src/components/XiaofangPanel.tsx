@@ -1,46 +1,20 @@
 // FangCode · 主对话区「小方」总 Agent（认领工牌 / 官方极简 CSS 小方 / 同步状态动画 / 需求整理与派发）
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../core/store';
-import { chatStream, type ChatMsg } from '../core/provider';
-import { TOOL_MAP, toolSchemas } from '../core/tools';
-import { autoArtifactsFromText } from '../core/artifacts';
 import { allCatalogModels } from '../core/catalog';
 import { switchModel } from '../core/models';
-import { sendMessage } from '../core/engine';
 import { useWorkspace } from '../core/workspace';
-import { compactLiteHistory, type LiteCompact } from '../core/context';
+import { useXiaofang, parseXfTasks as parseTasks } from '../core/xiaofang';
+import { useTeam } from '../core/team';
+import { MemberAvatarView, TeamManager } from './TeamManager';
+import { TeamActivity, TeamAssignDialog } from './TeamActivity';
 import { hasVoice, startBestVoice, type VoiceStop } from '../core/voice';
 import { anchorFromTextarea, composeDictation, joinSpoken, type CaretRange, type DictationAnchor } from '../core/dictation';
 import { DotField } from './DotField';
 import { Icon } from './Icon';
 
-interface XiangMsg { id: string; role: 'user' | 'assistant'; content: string; ts: number }
+export { XIAOFANG_PERSONA } from '../core/xiaofang';
 type XfPhase = 'idle' | 'thinking' | 'replying' | 'typing' | 'sleeping' | 'happy';
-const CHAT_KEY = 'fangcode:xiaofang:chat';
-const CTX_KEY = 'fangcode:xiaofang:ctx';
-const CLAIM_KEY = 'fangcode:xiaofang:claimed';
-const BADGE_KEY = 'fangcode:xiaofang:badgeId';
-const uid = () => 'xm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-const load = (): XiangMsg[] => { try { const r = localStorage.getItem(CHAT_KEY); const a = r ? JSON.parse(r) : []; return Array.isArray(a) ? a : []; } catch { return []; } };
-const save = (list: XiangMsg[]) => { try { localStorage.setItem(CHAT_KEY, JSON.stringify(list.slice(-200))); } catch { /* ignore */ } };
-const loadCtx = (): LiteCompact => { try { const r = localStorage.getItem(CTX_KEY); const j = r ? JSON.parse(r) : null; if (j && typeof j.summary === 'string') return { summary: j.summary, compacted: Math.max(0, Number(j.compacted) || 0) }; } catch { /* ignore */ } return { summary: '', compacted: 0 }; };
-const saveCtx = (m: LiteCompact) => { try { localStorage.setItem(CTX_KEY, JSON.stringify(m)); } catch { /* ignore */ } };
-
-/** 小方固定人格：与具体模型厂商无关，不随接入的模型变化 */
-export const XIAOFANG_PERSONA = `你是「小方」，用户的个人总控 Agent，固定人格，与模型厂商无关。
-【职责】理解需求、直接完成轻中量任务、把大任务拆成可执行子任务、按需经 A2A 派发、选合适模型、审批并汇总各对话进展。
-【成果直出】需要整理、画图、报告、网页、SVG、表格或代码成品时，直接调用 draw_chart / make_report / present_artifact 显示到右侧栏；对话只回 2–4 句结论，不重复贴全文，不让用户二次点击；简单问答不强行生成。
-【规则】停用的工具不重试；派发前先 a2a_list_agents，再 a2a_send_task 并汇总结果；不编造未调用结果。沉稳、直接、务实，不卖萌、不客套、不写解释性废话；日常问候自然回应 1–2 句，不机械复读同一句，不每次都只回「需要我做什么」。输出先给判断再给拆解，拆解用编号列表，每条动词开头并写验收标准。`;
-
-function parseTasks(text: string): string[] {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const out: string[] = [];
-  for (const l of lines) {
-    const m = l.match(/^(?:→|-\s*任务[:：]|\d+[.、)]\s*)(.+)$/);
-    if (m && m[1].trim().length > 4) out.push(m[1].replace(/^\*\*|\*\*$/g, '').trim());
-  }
-  return out.slice(0, 6);
-}
 
 /** 纯 CSS/HTML 小方：按官方头像画法——纯亮青蓝 #00D0F8 方块 + 靠上的两只黑色胶囊竖眼，无渐变无高光；眨眼交给 CSS 定时 */
 export function XiaoFangChar({ phase, mini = false }: { phase: XfPhase; mini?: boolean }) {
@@ -85,20 +59,22 @@ function XiaoFangBadge({ id, stamped, small = false }: { id: string; stamped?: b
 }
 
 export function XiaofangPanel() {
-  const [msgs, setMsgs] = useState<XiangMsg[]>(load);
+  const { msgs, busy, mode, dispatching, claimed, badgeId, toolNote, ctxMeta, sleeping } = useXiaofang();
   const [input, setInput] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [mode, setMode] = useState<'none' | 'thinking' | 'replying' | 'typing' | 'happy'>('none');
-  const [dispatching, setDispatching] = useState(false);
-  const [claimed, setClaimed] = useState<boolean>(() => { try { return localStorage.getItem(CLAIM_KEY) === '1'; } catch { return false; } });
-  const [badgeId, setBadgeId] = useState<string>(() => { try { return localStorage.getItem(BADGE_KEY) || 'XF-001'; } catch { return 'XF-001'; } });
   const [claiming, setClaiming] = useState(false);
   const [foldOpen, setFoldOpen] = useState(true);
-  const [sleeping, setSleeping] = useState(false);
-  const [toolNote, setToolNote] = useState('');
-  const [ctxMeta, setCtxMeta] = useState<LiteCompact>(loadCtx);
+  const [teamOpen, setTeamOpen] = useState(false);
+  const [assignOpen, setAssignOpen] = useState(false);
+  const [assignMemberId, setAssignMemberId] = useState<string | undefined>(undefined);
+  const teams = useTeam((s) => s.teams);
+  const activeTeamId = useTeam((s) => s.activeTeamId);
+  const setActiveTeam = useTeam((s) => s.setActiveTeam);
+  const collab = useTeam((s) => s.collab);
+  const setCollab = useTeam((s) => s.setCollab);
+  const jobs = useTeam((s) => s.jobs);
+  const activeTeam = teams.find((t) => t.id === activeTeamId) ?? teams[0];
+  const workingMemberIds = useMemo(() => new Set(jobs.filter((j) => j.teamId === activeTeam?.id && j.status === 'working').map((j) => j.memberId)), [jobs, activeTeam?.id]);
   const [ctxOpen, setCtxOpen] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
   const [listening, setListening] = useState(false);
   const listeningRef = useRef(false);
   const voiceAnchorRef = useRef<DictationAnchor | null>(null);
@@ -140,11 +116,11 @@ export function XiaofangPanel() {
   // 等待时打盹睡觉；任何交互唤醒
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (!busy && !dispatching && Date.now() - lastAct.current > 14000) setSleeping(true);
+      if (!busy && !dispatching && Date.now() - lastAct.current > 14000) useXiaofang.setState({ sleeping: true });
     }, 1000);
     return () => window.clearInterval(timer);
   }, [busy, dispatching]);
-  const wake = () => { lastAct.current = Date.now(); setSleeping(false); };
+  const wake = () => { lastAct.current = Date.now(); useXiaofang.getState().wake(); };
   useEffect(() => () => {
     voiceSessionRef.current += 1;
     listeningRef.current = false;
@@ -298,19 +274,15 @@ export function XiaofangPanel() {
   };
 
   const claim = () => {
-    if (claiming) return;
+    if (claiming || claimed) return;
     setClaiming(true); wake();
-    const nextId = 'XF-' + String(Math.floor(100 + Math.random() * 900));
-    setBadgeId(nextId);
     window.setTimeout(() => {
-      try { localStorage.setItem(CLAIM_KEY, '1'); localStorage.setItem(BADGE_KEY, nextId); } catch { /* ignore */ }
-      setClaimed(true); setClaiming(false);
-      useApp.getState().toast('小方已领取工牌，开始工作', 'ok');
+      setClaiming(false);
+      useXiaofang.getState().claim();
     }, 900);
   };
 
   const scrollBottom = () => window.setTimeout(() => listRef.current?.scrollTo({ top: 9e9, behavior: 'smooth' }), 30);
-  const push = (m: XiangMsg) => setMsgs((prev) => { const next = [...prev, m]; save(next); scrollBottom(); return next; });
 
   const send = async () => {
     const text = input.trim();
@@ -319,139 +291,22 @@ export function XiaofangPanel() {
     if (listeningRef.current || voiceStopRef.current) cancelXfVoice();
     setInput('');
     caretRef.current = { start: 0, end: 0 };
-    const um: XiangMsg = { id: uid(), role: 'user', content: text, ts: Date.now() };
-    push(um);
-    setBusy(true); setMode('thinking');
-    const s = useApp.getState();
-    const provider = providers.find((p) => p.id === activeProviderId) ?? providers[0];
-    const aid = uid();
-    push({ id: aid, role: 'assistant', content: '', ts: Date.now() });
-    const artBefore = useApp.getState().artifacts.length;
-    let solved = false;
-    let accAll = '';
-    let lastShown = '';
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    const setContent = (c: string) => setMsgs((prev) => { const next = prev.map((m) => m.id === aid ? { ...m, content: c } : m); save(next); return next; });
-    try {
-      const recent = s.sessions.slice(-6).map((x) => x.title).join('、');
-      const libs = useApp.getState().artifacts.slice(0, 4).map((a) => `${a.kind}:${a.title}`).join('、');
-      const lite = compactLiteHistory([...msgs, um], ctxMeta, 3200);
-      let ctxNow = ctxMeta;
-      if (lite.meta.compacted !== ctxMeta.compacted || lite.meta.summary !== ctxMeta.summary) {
-        ctxNow = lite.meta;
-        setCtxMeta(ctxNow); saveCtx(ctxNow);
-      }
-      const sys = `${XIAOFANG_PERSONA}\n【当前】模型：${activeModel}｜最近对话：${recent || '无'}｜最近成果：${libs || '无'}${ctxNow.summary ? `\n【已压缩的历史对话】\n${ctxNow.summary}` : ''}`;
-      const history = lite.history.slice(-14).map((m) => ({ role: m.role, content: m.content.length > 4000 ? m.content.slice(0, 4000) + '…' : m.content }));
-      if (!provider) throw new Error('尚未配置模型供应商');
-      const loopMsgs: ChatMsg[] = [{ role: 'system', content: sys }, ...history];
-      for (let round = 0; round < 6; round++) {
-        if (ctrl.signal.aborted) break;
-        let stepText = '';
-        const calls: { id: string; name: string; args: string }[] = [];
-        setToolNote('');
-        const stream = chatStream({ provider, model: activeModel, messages: loopMsgs, tools: toolSchemas(undefined, text), temperature: s.settings.temperature, topP: s.settings.topP, signal: ctrl.signal, fast: false });
-        for await (const ev of stream) {
-          if (ev.type === 'text') {
-            if (!stepText) setMode('replying');
-            stepText += ev.delta;
-            lastShown = accAll + stepText;
-            setContent(lastShown);
-          } else if (ev.type === 'tool_call') {
-            calls.push({ id: ev.id, name: ev.name, args: ev.args });
-          }
-        }
-        accAll += stepText;
-        if (!calls.length) break;
-        loopMsgs.push({ role: 'assistant', content: stepText, toolCalls: calls });
-        for (const call of calls) {
-          if (ctrl.signal.aborted) break;
-          setMode('typing');
-          setToolNote(call.name);
-          let out = '';
-          const def = TOOL_MAP[call.name];
-          const pref = useApp.getState().toolPrefs?.[call.name];
-          let argsObj: Record<string, any> = {};
-          try { argsObj = call.args?.trim() ? JSON.parse(call.args) : {}; } catch { argsObj = {}; }
-          if (!def) out = JSON.stringify({ error: `未知工具：${call.name}` });
-          else if (pref?.enabled === false) out = JSON.stringify({ blocked: true, reason: `用户已停用工具 ${call.name}`, hint: '不要重试，告知用户可在「工具所有权」启用。' });
-          else {
-            const curState = useApp.getState();
-            const userApproval = pref?.approval ?? 'inherit';
-            const isMut = typeof def.mutating === 'function' ? !!def.mutating(argsObj) : !!def.mutating;
-            const needsGate = userApproval === 'allow' ? false : userApproval === 'ask' ? true : (isMut || call.name === 'mcp_call');
-            let allowed = true;
-            if (needsGate && userApproval !== 'allow') {
-              const perm = curState.settings.accessPermission;
-              if (userApproval !== 'ask' && perm === 'readonly') { allowed = false; out = JSON.stringify({ blocked: true, reason: '当前访问权限为只读访问', hint: '请用户切换访问权限或在工具所有权里单独放行。' }); }
-              else if (userApproval === 'ask' || perm === 'ask') {
-                allowed = await new Promise<boolean>((resolve) => curState.setConfirm({ title: `小方申请调用 ${call.name}`, body: `工具：${call.name}\n参数：${call.args.slice(0, 260)}\n是否允许本次调用？`, okLabel: '允许', cancelLabel: '拒绝', onOk: () => resolve(true), onCancel: () => resolve(false) }));
-                if (!allowed) out = JSON.stringify({ blocked: true, reason: '用户拒绝了本次操作', hint: '不要重试同一操作。' });
-              }
-            }
-            if (allowed && !out) {
-              try {
-                out = (await def.run(argsObj, { sessionId: curState.activeSessionId, readFiles: new Map(), searchedSymbols: new Set() })).content;
-              } catch (e: any) { out = JSON.stringify({ error: `工具异常：${e?.message ?? e}` }); }
-            }
-          }
-          loopMsgs.push({ role: 'tool', toolCallId: call.id, toolName: call.name, content: out.slice(0, 12000) });
-        }
-        setMode('thinking');
-      }
-      const created = useApp.getState().artifacts.length > artBefore;
-      if (ctrl.signal.aborted) {
-        const kept = accAll || lastShown;
-        if (!kept.trim() && !created) { accAll = '已停止。'; setContent(accAll); }
-        else { accAll = kept; setContent(kept); }
-        solved = !!accAll.trim();
-      } else {
-        if (accAll.trim()) setContent(accAll);
-        else if (created) { accAll = '已生成并显示在右侧栏。'; setContent(accAll); }
-        else accAll = '（模型没有返回内容，检查当前供应商配置后重试）';
-        if (!accAll.trim() || accAll.includes('模型没有返回内容')) { setContent(accAll); } else solved = true;
-        if (solved && !created && useApp.getState().artifacts.length === artBefore) {
-          try { autoArtifactsFromText(accAll, useApp.getState().activeSessionId); } catch { /* ignore */ }
-        }
-      }
-    } catch (e: any) {
-      if (ctrl.signal.aborted) {
-        const kept = accAll || lastShown;
-        if (!kept.trim()) setContent('已停止。');
-        else { accAll = kept; solved = true; }
-      } else {
-        setMsgs((prev) => { const next = prev.map((m) => m.id === aid ? { ...m, content: `调用失败：${String(e?.message ?? e).slice(0, 180)}` } : m); save(next); return next; });
-      }
-    } finally {
-      abortRef.current = null;
-      setToolNote('');
-      setBusy(false);
-      if (solved) {
-        setMode('happy');
-        window.setTimeout(() => setMode((m) => (m === 'happy' ? 'none' : m)), 2600);
-      } else setMode('none');
-      lastAct.current = Date.now(); scrollBottom();
-    }
+    scrollBottom();
+    await useXiaofang.getState().send(text);
+    lastAct.current = Date.now();
+    scrollBottom();
   };
+
   const dispatch = async (tasks: string[]) => {
-    if (!tasks.length || dispatching) return;
-    wake(); setDispatching(true); setMode('typing');
-    try {
-      for (const t of tasks.slice(0, 4)) {
-        const title = t.slice(0, 22);
-        const nid = useApp.getState().newSession(title);
-        useApp.getState().setPanel('sessions');
-        await sendMessage(t, { sessionId: nid });
-      }
-      useApp.getState().toast(`已派发 ${Math.min(tasks.length, 4)} 个对话任务`, 'ok');
-    } catch (e: any) { useApp.getState().toast(`派发失败：${String(e?.message ?? e).slice(0, 120)}`, 'warn'); }
-    finally { setDispatching(false); setMode('none'); lastAct.current = Date.now(); }
+    wake();
+    await useXiaofang.getState().dispatch(tasks);
+    lastAct.current = Date.now();
+    scrollBottom();
   };
 
   const phase: XfPhase = dispatching || mode === 'typing' ? 'typing' : mode === 'thinking' ? 'thinking' : mode === 'replying' ? 'replying' : sleeping ? 'sleeping' : mode === 'happy' ? 'happy' : 'idle';
   const statusText = phase === 'typing' ? (toolNote ? `正在调用 ${toolNote}…` : '正在敲键盘写代码…') : phase === 'thinking' ? '正在思考…' : phase === 'replying' ? '正在回复…' : phase === 'happy' ? '想到办法了！' : phase === 'sleeping' ? '打盹中…' : '待命中';
-  const newChat = () => { if (busy) return; setMsgs([]); save([]); const emptyCtx = { summary: '', compacted: 0 }; setCtxMeta(emptyCtx); saveCtx(emptyCtx); setCtxOpen(false); setToolNote(''); wake(); useApp.getState().toast('已开始新对话', 'ok'); };
+  const newChat = () => { if (busy) return; useXiaofang.getState().newChat(); setCtxOpen(false); wake(); };
 
   // 首次点进来：在主对话区认领小方
   if (!claimed) {
@@ -488,7 +343,7 @@ export function XiaofangPanel() {
           <div className="xf-hero">
             <div className="xf-hero-stage"><XiaoFangChar phase={phase} /></div>
             <div className="xf-hero-side">
-              <div className="xf-hero-name"><b>小方</b><span className="xf-hero-tag">总控 Agent</span></div>
+              <div className="xf-hero-name"><b>小方</b><span className="xf-hero-tag">{activeTeam ? `${activeTeam.emoji} ${activeTeam.name}` : '总控 Agent'}</span></div>
               <div className="xf-hero-status">{statusText}</div>
               <XiaoFangBadge id={badgeId} small />
             </div>
@@ -507,6 +362,38 @@ export function XiaofangPanel() {
                   </select>
                 </div>
               </div>
+
+              {activeTeam && (
+                <div className="xf-card xft-bar" data-ui="team-bar">
+                  <div className="xft-bar-top">
+                    <span className="xft-team-emoji" style={{ background: activeTeam.color }}>{activeTeam.emoji}</span>
+                    <div className="col xft-bar-info">
+                      <select className="field xft-team-select" value={activeTeam.id} onChange={(e) => { wake(); setActiveTeam(e.target.value); }} data-ui="team-switch" data-tip="切换 Agent Team">
+                        {teams.map((t) => <option key={t.id} value={t.id}>{t.emoji} {t.name}（{t.members.length} 人）</option>)}
+                      </select>
+                      <span className="faint ellipsis">{activeTeam.description || '自定义团队'}</span>
+                    </div>
+                    <button className="btn small ghost" onClick={() => { wake(); setTeamOpen(true); }} data-ui="team-manage"><Icon name="agents" size={12} />管理</button>
+                  </div>
+                  <div className="xft-roster">
+                    {activeTeam.members.length === 0 && <span className="faint xft-roster-empty">还没有下属，点「管理」添加成员、选头像并写明各自专长。</span>}
+                    {activeTeam.members.map((m) => (
+                      <button key={m.id} className={`xft-member-chip ${workingMemberIds.has(m.id) ? 'working' : ''}`} data-tip={`${m.name} · ${m.role}${m.skills.length ? '｜' + m.skills.join('、') : ''}`} data-ui="team-member-chip"
+                        onClick={() => { wake(); setInput((v) => `${v}${v && !/\s$/.test(v) ? ' ' : ''}@${m.name} `); window.setTimeout(() => inputRef.current?.focus(), 30); }}>
+                        <MemberAvatarView avatar={m.avatar} size={22} />
+                        <span className="ellipsis">{m.name}</span>
+                        {workingMemberIds.has(m.id) && <i className="xft-chip-dot" aria-label="正在干活" />}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="xft-bar-actions">
+                    <button className="btn small ghost xft-act" disabled={!activeTeam.members.length} onClick={() => { wake(); setAssignMemberId(undefined); setAssignOpen(true); }} data-ui="team-assign-open"><Icon name="send" size={11} />派活</button>
+                    <button className={`xft-collab ${collab ? 'on' : ''}`} onClick={() => { wake(); setCollab(!collab); }} data-ui="team-collab" data-tip={collab ? '关闭后小方单干，不自动派活' : '打开后小方会按专长自动把子任务派给成员'} aria-pressed={collab}>
+                      <span className="xft-sw"><i /></span>{collab ? '团队协作 · 开' : '单干模式'}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="xf-stats">
                 <div className="xf-stat"><b>{sessions.length}</b><span>对话</span></div>
                 <div className="xf-stat"><b>{doneCount}</b><span>有内容</span></div>
@@ -534,6 +421,8 @@ export function XiaofangPanel() {
               )}
             </div>
           </div>
+
+          {activeTeam && <TeamActivity teamId={activeTeam.id} />}
 
           <div className="xf-msgs">
             {ctxMeta.summary && (
@@ -629,11 +518,13 @@ export function XiaofangPanel() {
                 <span className="voice-bars" aria-hidden="true"><i /><i /><i /></span>听写中
               </span>
             )}
-            <button className={`btn small ghost voice-btn ${listening ? 'listening' : ''}`} style={listening ? { color: 'var(--signal)' } : undefined} onClick={() => void toggleXfVoice()} data-tip={listening ? '截断语音（仍会把最后一句识别完）' : '语音输入（长按空格也可以）'} data-ui="xf-voice-btn" aria-label={listening ? '停止听写' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={13} /></button>
-            <button className={`btn small ${busy ? 'danger' : 'primary'}`} disabled={!busy && !input.trim()} onClick={() => busy ? abortRef.current?.abort() : void send()} data-tip={busy ? '停止生成' : '发送'} data-ui="xf-send-btn" aria-label={busy ? '停止' : '发送'}><Icon name={busy ? 'stop' : 'arrow-right'} size={13} /></button>
+            <button className={`btn small ghost voice-btn ${listening ? 'listening' : ''}`} style={listening ? { color: 'var(--signal)' } : undefined} onClick={() => void toggleXfVoice()} data-tip={listening ? '停止听写' : '语音输入'} data-ui="xf-voice-btn" aria-label={listening ? '停止听写' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={13} /></button>
+            <button className={`btn small ${busy ? 'danger' : 'primary'}`} disabled={!busy && !input.trim()} onClick={() => busy ? useXiaofang.getState().stop() : void send()} data-tip={busy ? '停止生成' : '发送'} data-ui="xf-send-btn" aria-label={busy ? '停止' : '发送'}><Icon name={busy ? 'stop' : 'arrow-right'} size={13} /></button>
           </div>
         </div>
       </div>
+      {teamOpen && <TeamManager onClose={() => setTeamOpen(false)} />}
+      {assignOpen && activeTeam && <TeamAssignDialog team={activeTeam} defaultMemberId={assignMemberId} onClose={() => setAssignOpen(false)} />}
     </main>
   );
 }

@@ -243,10 +243,32 @@ export function ThinkingGlyph({ variant, active, frame }: { variant: string; act
   return <span className="think-glyph star" key={frame} style={{ opacity: active ? 1 : 0.7 }}>{ch}</span>;
 }
 
-/** 一行思考：Codex 风格（单行扫光文字 + 折叠）或旧版字形动画 */
-export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }: { thinking: ThinkingState; variant: string; gateSec: number; vendor?: string }) {
+/** 思考正文：展开后自动贴底跟随，用户手动上滚暂停、滚回底部恢复；历史已结束的思考从顶部读 */
+function ThinkBody({ text, className = 'cx-body', followBottom = true }: { text: string; className?: string; followBottom?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const followRef = useRef(followBottom);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (followRef.current) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div
+      ref={ref}
+      className={className}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 22;
+      }}
+    >
+      {text}
+    </div>
+  );
+}
+
+/** 一行思考：Codex 风格（单行扫光文字 + 折叠）或旧版字形动画；展开状态由对话区统一受控，保证同一时间只开一个框 */
+export function ThinkingLive({ thinking, variant, vendor: vendorProp, open, onToggle }: { thinking: ThinkingState; variant: string; vendor?: string; open: boolean; onToggle: () => void }) {
   const [now, setNow] = useState(Date.now());
-  const [open, setOpen] = useState(false);
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), variant === 'claude' ? 60 : 200);
     return () => window.clearInterval(id);
@@ -261,8 +283,6 @@ export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }:
   const pool = VENDOR_VERBS[vendor] ?? THINK_VERBS;
   const verb = pool[verbIdx % pool.length];
   const elapsed = Math.max(0, (now - thinking.startedAt) / 1000);
-  const ratio = gateSec > 0 ? elapsed / gateSec : 0;
-  const status = ratio >= 0.8 ? '快想完了' : ratio >= 0.5 ? '还在想' : '';
 
   if (variant === 'claude') {
     // Claude Code 桌面端：WorkingMark 三颗浅蓝点 3D 环 + 底部耗时 / ↓ token 状态行
@@ -270,7 +290,7 @@ export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }:
     return (
       <div className="cc-think" data-ui="thinking-line">
         <div className="cc-line">
-          <button className="cc-btn" onClick={() => setOpen(!open)} aria-expanded={open} aria-label={`正在思考 ${fmtDur(elapsed)}，点击${open ? '收起' : '查看'}思考过程`}>
+          <button className="cc-btn" onClick={onToggle} aria-expanded={open} aria-label={`正在思考 ${fmtDur(elapsed)}，点击${open ? '收起' : '查看'}思考过程`}>
             <WorkingMark size={24} />
             <span className="cc-meta cc-status" data-ui="working-status">{status}</span>
             <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
@@ -278,7 +298,7 @@ export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }:
           <span className="cx-grow" />
           {elapsed >= 2 && <span className="cx-esc">Esc 打断</span>}
         </div>
-        {open && <div className="cx-body">{thinking.text.trim() || '（还没有输出思考内容）'}</div>}
+        {open && <ThinkBody text={thinking.text.trim() || '（还没有输出思考内容）'} />}
       </div>
     );
   }
@@ -287,38 +307,41 @@ export function ThinkingLive({ thinking, variant, gateSec, vendor: vendorProp }:
     return (
       <div className="cx-think" data-ui="thinking-line">
         <div className="cx-line">
-          <button className="cx-btn" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <button className="cx-btn" onClick={onToggle} aria-expanded={open}>
             <span className="cx-breathe" aria-hidden="true"><i /></span>
             <CodexShimmer />
             <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
           </button>
-          {elapsed >= 1 && <span className="cx-time">{Math.floor(elapsed)}s</span>}
+          {elapsed >= 1 && <span className="cx-time">{fmtDur(elapsed)}</span>}
           <span className="cx-grow" />
           {elapsed >= 2 && <span className="cx-esc">Esc 打断</span>}
         </div>
-        {open && <div className="cx-body">{thinking.text.trim() || '（还没有输出思考内容）'}</div>}
+        {open && <ThinkBody text={thinking.text.trim() || '（还没有输出思考内容）'} />}
       </div>
     );
   }
 
   return (
-    <div className="think-line" data-ui="thinking-line">
-      <ThinkingGlyph variant={variant} active frame={frame} />
-      <ShimmerWord word={verb} />
-      {status && <span className="tag warn" style={{ height: 17 }}>{status}</span>}
-      <span className="think-meta">{thinking.tokens.toLocaleString('zh-CN')} token · {elapsed.toFixed(0)}s</span>
-      <span className="think-esc">esc 打断</span>
+    <div className="think-line think-line-wrap" data-ui="thinking-line">
+      <div className="think-line-main">
+        <button className="think-toggle" onClick={onToggle} aria-expanded={open} style={{ padding: 0, gap: 6 }}>
+          <ThinkingGlyph variant={variant} active frame={frame} />
+          <ShimmerWord word={verb} />
+          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
+        </button>
+        <span className="think-meta">{thinking.tokens.toLocaleString('zh-CN')} token · {fmtDur(elapsed)}</span>
+        <span className="think-esc">esc 打断</span>
+      </div>
+      {open && <ThinkBody className="cx-body think-detail" text={thinking.text.trim() || '（还没有输出思考内容）'} />}
     </div>
   );
 }
 
-/** 已结束（或被闸截断）的思考行：Codex 风格折叠为一行“已思考 N 秒”，点开看过程 */
-export function ThinkingDone({ thinking, variant, gateSec }: { thinking: ThinkingState; variant: string; gateSec: number }) {
-  const [open, setOpen] = useState(false);
+/** 已结束（或被闸截断）的思考行：折叠为一行“思考了 N 秒/已思考 N token”，点开看过程 */
+export function ThinkingDone({ thinking, variant, open, onToggle }: { thinking: ThinkingState; variant: string; open: boolean; onToggle: () => void }) {
   const dur = ((thinking.endedAt ?? thinking.startedAt) - thinking.startedAt) / 1000;
   const truncated = thinking.truncatedBy && thinking.truncatedBy !== 'user';
-  const truncLabel = thinking.truncatedBy === 'token' ? '思考 token 闸截断' : thinking.truncatedBy === 'time' ? '思考时长闸截断' : thinking.truncatedBy === 'user' ? '被用户叫停' : '';
-  void gateSec;
+  const truncLabel = thinking.truncatedBy === 'user' ? '被用户叫停' : '';
   const summary = thinking.summary || thinking.text.trim().slice(0, 140);
   if (!thinking.tokens && !thinking.text.trim()) return null;
 
@@ -326,30 +349,29 @@ export function ThinkingDone({ thinking, variant, gateSec }: { thinking: Thinkin
     return (
       <div className="cc-think cc-think-done" data-ui="thinking-done">
         <div className="cc-line">
-          <button className="cc-btn cc-done" onClick={() => setOpen(!open)} aria-expanded={open} aria-label={`思考了 ${fmtDur(dur)}，点击${open ? '收起' : '查看'}思考过程`}>
+          <button className="cc-btn cc-done" onClick={onToggle} aria-expanded={open} aria-label={`思考了 ${fmtDur(dur)}，点击${open ? '收起' : '查看'}思考过程`}>
             <span className="cc-done-text">思考了 {fmtDur(dur)}</span>
             {thinking.tokens > 0 && <span className="cc-meta">({fmtTokens(thinking.tokens)} tokens)</span>}
             {truncated && <span className="cx-trunc">{thinking.truncatedBy === 'token' ? 'token 上限' : '时长上限'}</span>}
             <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
           </button>
         </div>
-        {open && <div className="cx-body">{thinking.text.trim() || summary || '（没有记录到思考过程文本）'}</div>}
+        {open && <ThinkBody followBottom={false} text={thinking.text.trim() || summary || '（没有记录到思考过程文本）'} />}
       </div>
     );
   }
 
   if (variant === 'codex') {
-    const secs = Math.max(1, Math.round(dur));
     return (
       <div className="cx-think" data-ui="thinking-done">
         <div className="cx-line">
-          <button className="cx-btn cx-done" onClick={() => setOpen(!open)} aria-expanded={open}>
-            <span>已思考 {secs} 秒</span>
+          <button className="cx-btn cx-done" onClick={onToggle} aria-expanded={open}>
+            <span>已思考 {fmtDur(dur)}</span>
             {truncated && <span className="cx-trunc">{thinking.truncatedBy === 'token' ? 'token 上限' : '时长上限'}</span>}
             <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} sw={1.8} />
           </button>
         </div>
-        {open && <div className="cx-body">{thinking.text.trim() || summary || '（没有记录到思考过程文本）'}</div>}
+        {open && <ThinkBody followBottom={false} text={thinking.text.trim() || summary || '（没有记录到思考过程文本）'} />}
       </div>
     );
   }
@@ -358,14 +380,14 @@ export function ThinkingDone({ thinking, variant, gateSec }: { thinking: Thinkin
     <div className="think" data-ui="thinking-done">
       <div className="think-line">
         <span className="think-glyph star" style={{ opacity: 0.75 }}>{truncated ? '✽' : '✻'}</span>
-        <span>已思考 {thinking.tokens.toLocaleString('zh-CN')} token · {dur.toFixed(1)}s</span>
+        <span>已思考 {thinking.tokens.toLocaleString('zh-CN')} token · {fmtDur(dur)}</span>
         {thinking.truncatedBy && <span className="think-trunc">{truncLabel}</span>}
-        <button className="think-toggle" onClick={() => setOpen(!open)} style={{ marginLeft: 4 }}>
+        <button className="think-toggle" onClick={onToggle} aria-expanded={open} style={{ marginLeft: 4 }}>
           <Icon name={open ? 'chevron-down' : 'chevron-right'} size={12} sw={1.8} />{open ? '收起过程' : '看摘要'}
         </button>
       </div>
       {truncated && summary && <div className="think-detail">{summary}</div>}
-      {open && <div className="think-detail">{thinking.text.trim() || '（没有记录到思考过程文本）'}</div>}
+      {open && <ThinkBody className="think-detail" followBottom={false} text={thinking.text.trim() || '（没有记录到思考过程文本）'} />}
     </div>
   );
 }
@@ -405,13 +427,6 @@ export function ThinkingPreview({ variant }: { variant: string }) {
       <span className="think-meta">120ms/帧 · 镜像回环</span>
     </div>
   );
-}
-
-export function useGateInfo() {
-  const tier = useApp((s) => s.settings.thinkingTier);
-  const timeLimit = useApp((s) => s.settings.thinkingTimeLimitSec);
-  const tokenLimit = useApp((s) => s.settings.thinkingTokenLimit);
-  return { tier, timeLimit, tokenLimit };
 }
 
 export const VARIANT_LABELS: { id: string; name: string; desc: string }[] = [

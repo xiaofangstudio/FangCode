@@ -18,7 +18,10 @@ import { bootOpenCode } from './core/opencode';
 import { syncEnginesFromDisk } from './core/engines';
 import { openLocalFolderAsWorkspace } from './core/project';
 import { startScheduler } from './core/scheduler';
-import { applyFullscreen, closeFullscreenFlow, syncFullscreen } from './core/fullscreen';
+import { applyFullscreen, closeFullscreenFlow, syncFullscreen, toggleFullscreen } from './core/fullscreen';
+import { bootPlugins, registerPluginDropHandlers } from './core/plugins';
+import { nativeAppMemory } from './core/native';
+import { startRemoteBridge, stopRemoteBridge } from './core/remote';
 
 export { openLocalFolderAsWorkspace } from './core/project';
 
@@ -60,6 +63,7 @@ function TopBar() {
   const sessionTitle = useApp((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.title ?? '');
   const running = useApp((s) => s.runningSessionId !== null);
   const deckOpen = useWorkspace((s) => s.deckOpen);
+  const fsOn = useApp((s) => s.fsOn);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -80,6 +84,7 @@ function TopBar() {
         <button className={`tb-icon ${moreOpen ? 'on' : ''}`} data-tip="更多" aria-label="更多" data-ui="topbar-more" onClick={() => setMoreOpen(!moreOpen)}><Icon name="more-horizontal" size={16} /></button>
         {moreOpen && (
           <div className="popover tb-menu" data-ui="topbar-menu">
+            <button className="menu-item" onClick={() => menuAct(() => toggleFullscreen())} data-ui="menu-fullscreen"><Icon name={fsOn ? 'minimize' : 'maximize'} size={14} /><span className="grow">{fsOn ? '退出全屏' : '进入全屏'}</span><kbd>F11</kbd></button>
             <button className="menu-item" onClick={() => menuAct(() => useApp.getState().setLayout({ rightVisible: !layout.rightVisible }))}><Icon name="columns" size={14} /><span className="grow">{layout.rightVisible ? '收起右栏' : '展开右栏'}</span><span className="faint">自省 · 自改 · 审计 · 产物</span></button>
             <button className="menu-item" onClick={() => menuAct(() => void openLocalFolderAsWorkspace())} data-ui="menu-open-folder"><Icon name="folder" size={14} /><span className="grow">{useApp.getState().workspaceRoot ? '切换本地文件夹…' : '打开本地文件夹…'}</span><span className="faint">作为工作区</span></button>
             <button className="menu-item" onClick={() => menuAct(() => useApp.setState({ rolePreview: { open: true } }))}><Icon name="eye" size={14} /><span className="grow">角色与系统提示词</span></button>
@@ -93,9 +98,10 @@ function TopBar() {
   );
 }
 
-const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'mcp' | 'git' | 'xiaofang' | 'studio' | 'a2a' | 'tools'; icon: string; label: string }[] = [
+const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'mcp' | 'git' | 'xiaofang' | 'studio' | 'a2a' | 'tools' | 'terminal'; icon: string; label: string }[] = [
   { id: 'xiaofang', icon: 'circle-dot', label: '小方' },
   { id: 'sessions', icon: 'chat', label: '会话' },
+  { id: 'terminal', icon: 'terminal2', label: '终端' },
   { id: 'studio', icon: 'palette', label: '创作工作台' },
   { id: 'a2a', icon: 'globe', label: 'A2A 协作' },
   { id: 'tools', icon: 'shield', label: '工具所有权' },
@@ -170,15 +176,64 @@ function Resizer({ side, onDrag }: { side: 'left' | 'right'; onDrag: (w: number)
   return <div className={`resizer ${dragging ? 'dragging' : ''}`} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} data-ui={`resizer-${side}`} title="拖拽调整宽度（AI 也能改）" />;
 }
 
+function fmtMem(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(bytes >= 100 * 1024 ** 2 ? 0 : 1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+/** 当前对话消息正文、思考、工具参数/结果与摘要的真实字符串占用（JS 字符串按 UTF-16 每字符 2 字节） */
+function currentConversationBytes(): number {
+  const s = useApp.getState();
+  const sess = s.sessions.find((x) => x.id === s.activeSessionId) ?? s.sessions[0];
+  if (!sess) return 0;
+  let chars = sess.contextSummary?.length ?? 0;
+  for (const m of sess.messages) {
+    chars += (m.content?.length ?? 0) + (m.thinking?.text?.length ?? 0) + (m.error?.length ?? 0);
+    for (const tc of m.toolCalls ?? []) chars += (tc.name?.length ?? 0) + (tc.args?.length ?? 0) + (tc.result?.length ?? 0);
+  }
+  for (const t of sess.todos ?? []) chars += t.text?.length ?? 0;
+  return chars * 2;
+}
+
+function MemoryStatus() {
+  const [total, setTotal] = useState<number | null>(null);
+  const [conv, setConv] = useState(0);
+  useEffect(() => {
+    let stopped = false;
+    const tick = async () => {
+      if (document.hidden) return;
+      const mem = await nativeAppMemory();
+      if (stopped) return;
+      if (mem) setTotal(mem.totalBytes);
+      setConv(currentConversationBytes());
+    };
+    void tick();
+    const id = window.setInterval(() => { void tick(); }, 2000);
+    return () => { stopped = true; window.clearInterval(id); };
+  }, []);
+  return (
+    <>
+      <span className="sep" />
+      <span className="status-item" data-ui="status-mem">总内存 <b>{total === null ? '—' : fmtMem(total)}</b></span>
+      <span className="sep" />
+      <span className="status-item" data-ui="status-conv-mem">对话内存 <b>{fmtMem(conv)}</b></span>
+    </>
+  );
+}
+
 function StatusBar() {
   const model = useApp((s) => s.activeModel);
   const balance = useApp((s) => s.balance);
-  const sessions = useApp((s) => s.sessions);
-  const activeId = useApp((s) => s.activeSessionId);
   const running = useApp((s) => s.runningSessionId !== null);
   const queued = useApp((s) => s.queue.filter((q) => q.status === 'queued').length);
-  const sess = sessions.find((x) => x.id === activeId);
-  const tokens = sess?.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) ?? 0;
+  // 直接选 token 总数：流式输出时仅总 token 变化才重渲染，不再每次状态更新都全量扫描消息
+  const tokens = useApp((s) => {
+    const sess = s.sessions.find((x) => x.id === s.activeSessionId);
+    return sess ? sess.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) : 0;
+  });
   const stale = catalogStaleDays();
   return (
     <footer className="statusbar" data-ui="statusbar">
@@ -190,6 +245,7 @@ function StatusBar() {
       <span className="status-item" data-ui="status-balance">余额 <b>{balance.state === 'ok' ? balance.amount : balance.state === 'loading' ? '读取中…' : balance.state === 'error' ? '读取失败' : '不可读'}</b></span>
       <span className="grow" />
       {stale > 0 && <span className="status-item" style={{ color: 'var(--warn)' }}>模型目录过期 {stale} 天</span>}
+      <MemoryStatus />
     </footer>
   );
 }
@@ -203,6 +259,48 @@ export default function App() {
   const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   const themeMode = settings.themeMode ?? 'light';
   const resolvedTheme: 'light' | 'dark' = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode === 'dark' ? 'dark' : 'light';
+  const deckOpen = useWorkspace((s) => s.deckOpen);
+  const deckMaximized = useWorkspace((s) => s.deckMaximized);
+  const deckPeek = useWorkspace((s) => s.deckPeek);
+  const chatCollapsed = deckOpen && deckMaximized && !deckPeek;
+  const [chatStage, setChatStage] = useState<'normal' | 'card' | 'dot'>('normal');
+  const [cardScale, setCardScale] = useState(0.16);
+  const mainSlotRef = useRef<HTMLDivElement>(null);
+
+  // 侧边栏最大化：对话先缩成左下角小卡片，再收成一个可点击展开的小圆点
+  useEffect(() => {
+    if (!chatCollapsed) { setChatStage('normal'); return; }
+    const el = mainSlotRef.current;
+    if (el) {
+      const w = Math.max(1, el.offsetWidth);
+      const h = Math.max(1, el.offsetHeight);
+      setCardScale(Math.max(0.06, Math.min(0.28, Math.min(176 / w, 118 / h))));
+    }
+    setChatStage('card');
+    const t = window.setTimeout(() => setChatStage('dot'), 680);
+    return () => window.clearTimeout(t);
+  }, [chatCollapsed]);
+
+  // 点击小圆点展开对话后，鼠标离开对话区/侧边栏/浮层一段时间，再次自动最大化侧边栏
+  useEffect(() => {
+    if (!deckPeek) return;
+    let timer = 0;
+    const keepOpen = (t: EventTarget | null) => {
+      const el = t as HTMLElement | null;
+      return !!el?.closest?.('.main-slot, .deck, .popover, .tb-menu, .modal, .dialog, .effort-pop, .open-menu, [role="dialog"]');
+    };
+    const onMove = (e: PointerEvent) => {
+      if (keepOpen(e.target)) { if (timer) { window.clearTimeout(timer); timer = 0; } return; }
+      if (!timer) timer = window.setTimeout(() => { timer = 0; if (useWorkspace.getState().deckPeek) useWorkspace.getState().setDeckPeek(false); }, 420);
+    };
+    document.addEventListener('pointermove', onMove, { passive: true });
+    return () => { document.removeEventListener('pointermove', onMove); if (timer) window.clearTimeout(timer); };
+  }, [deckPeek]);
+
+  useEffect(() => {
+    startRemoteBridge();
+    return () => stopRemoteBridge();
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -227,6 +325,9 @@ export default function App() {
       if (String(useApp.getState().tokens.signal).toLowerCase() === '#3f7d8c') useApp.getState().setTokens({ signal: '#4a98f0' });
     } catch { /* ignore */ }
     const motion = useApp.getState().settings.motionLevel;
+    // 启动即加载插件目录里的 .plu（按 priority 优先应用），并监听 .plu 拖入导入
+    void bootPlugins();
+    const stopPluginDrop = registerPluginDropHandlers();
     // 启动全屏：开启后开场动画直接以全屏（F11 状态）播放，进入主界面后保持全屏
     if (useApp.getState().settings.fullscreenLaunch) void applyFullscreen(true);
     const onFsSync = () => { void syncFullscreen(); };
@@ -245,6 +346,7 @@ export default function App() {
     return () => {
       window.removeEventListener('focus', onFsSync);
       document.removeEventListener('fullscreenchange', onFsSync);
+      stopPluginDrop();
       window.clearTimeout(t1); window.clearTimeout(t2); stopScheduler();
     };
   }, []);
@@ -254,6 +356,11 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         useApp.getState().setCommandOpen(!useApp.getState().commandOpen);
+      }
+      if (e.key === 'F11') {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
@@ -282,6 +389,10 @@ export default function App() {
   );
 
   const order: ('left' | 'main' | 'right')[] = layout.leftOnRight ? ['main', 'left', 'right'] : ['left', 'main', 'right'];
+  const deckLeft = !layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0;
+  const deckRight = (layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0) + (layout.rightVisible ? layout.rightWidth : 0);
+  const bodyVars = { '--deck-left': `${deckLeft}px`, '--deck-right': `${deckRight}px` } as React.CSSProperties;
+  const chatDot = chatCollapsed && chatStage === 'dot';
 
   return (
     <div className={`app${booted ? '' : ' is-booting'}${fsOn && !layout.leftVisible ? ' fs-float' : ''}`} data-motion={settings.motionLevel} data-ui="root">
@@ -294,13 +405,22 @@ export default function App() {
       )}
       <div className="shell">
         {layout.railVisible && <Rail />}
-        <div className="body">
+        <div className="body" style={bodyVars}>
           {order.map((k) => {
             if (k === 'left') return <React.Fragment key="left">{leftEl}{layout.leftVisible && <Resizer side="left" onDrag={setLeftW} />}</React.Fragment>;
             if (k === 'right') return <React.Fragment key="right">{layout.rightVisible && <Resizer side="right" onDrag={setRightW} />}{rightEl}</React.Fragment>;
-            return <MainPanel key="main" />;
+            return (
+              <div key="main" ref={mainSlotRef} className={`main-slot${chatCollapsed && chatStage === 'card' ? ' chat-card' : ''}${chatDot ? ' chat-dot' : ''}`} style={{ '--chat-card-scale': String(cardScale) } as React.CSSProperties}>
+                <MainPanel />
+              </div>
+            );
           })}
           <SideDeck />
+          {chatDot && (
+            <button className="deck-chat-dot" data-ui="deck-chat-dot" data-tip="点击展开对话" aria-label="点击展开对话" onPointerDown={(e) => { if (e.button !== 0) return; e.preventDefault(); useWorkspace.getState().setDeckPeek(true); }} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); useWorkspace.getState().setDeckPeek(true); } }}>
+              <Icon name="chat" size={15} />
+            </button>
+          )}
         </div>
       </div>
       {layout.statusBarVisible && <StatusBar />}

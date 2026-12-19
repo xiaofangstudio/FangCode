@@ -12,7 +12,7 @@ const DANCE_INJECT = `${stripSkillFrontmatter(danceSkillRaw)}
 【FangCode 内置运行说明 · 必须遵守】
 1. 这是已内置的 vibe-motion/dance 技能：脚本、参考文档和 41.70 秒默认 BGM 随应用离线打包，不依赖当前工作目录。
 2. 需要看细节时调用 skill_resource：{"skill":"dance","path":"references/direction.md"}；可用 path：SKILL.md、references/direction.md、references/effects.md、references/iphone.md、scripts/default_bgm.py、scripts/cues.py、scripts/seams.py、assets/fearless-funk-slowed.mp3（音频是二进制，不要用 skill_resource 读）。
-3. 要运行脚本前，先调用 skill_extract：{"skill":"dance"}，它会把全部文件释放到当前项目的 .fangcode/skills/dance/。若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞上方点「选择项目」，不要直接开跑。
+3. 要运行脚本前，先调用 skill_extract：{"skill":"dance"}，它会把全部文件释放到当前项目的 .fangcode/skills/dance/。若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞底部点「选择项目」，不要直接开跑。
 4. 释放后所有命令都在项目根目录执行：Windows 用 python，macOS/Linux 用 python3；脚本路径写 .fangcode/skills/dance/scripts/cues.py 等；设置 PROJECT 为项目根目录；默认 BGM 路径用 \`python .fangcode/skills/dance/scripts/default_bgm.py "<项目绝对路径>"\` 获取（离线自带 assets/fearless-funk-slowed.mp3，41.70 秒，SHA-256 0509fd78827724a0595fd99431038d023d9b72588f35fc571b78fce87e0e33b3）。
 5. 成片默认 3:4 竖屏 1080×1440、60 fps、H.264 MP4 + AAC 立体声 faststart；完成后用 seams.py 生成 contact sheet 并自检转场。`;
 
@@ -29,7 +29,7 @@ const LIVE_INJECT = `${stripSkillFrontmatter(liveSkillRaw)}
 1. 这是已改造的内置 vibe-motion/live 技能：生图不再依赖 Antigravity CLI（agy）或固定的 Nano Banana 3，而是接入 FangCode「模型」面板 →「生图模型 · 透明底」里配置的任意生图 API。
 2. 遇到生图/图片动效任务时，由你自己（大模型）写并润色每层的生图 prompt，然后调用 image_generate 工具：{"prompt":"...","name":"girl","ratio":"3:4","transparent":true,"strict_transparent":true,"references":["<项目>/shot/source.png"],"output_path":"shot/layers/raw/girl.png"}。transparent 默认 true；返回的 alpha.hasAlpha 为 false 时按失败处理（重试或提醒用户换支持透明底的生图模型）。
 3. 需要看细节用 skill_resource：{"skill":"live","path":"references/layer-planning.md"}（还可读 motion-recipes.md、custom-passes.md、image-api.md、SKILL.md、scripts/*.py）。
-4. 要运行脚本前先 skill_extract：{"skill":"live"}，文件释放到当前项目 .fangcode/skills/live/；若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞上方点「选择项目」，不要直接开跑（image_generate 没有项目也无法把图层写盘）。
+4. 要运行脚本前先 skill_extract：{"skill":"live"}，文件释放到当前项目 .fangcode/skills/live/；若尚未选择项目（workspaceRoot 为空），先提示用户在输入坞底部点「选择项目」，不要直接开跑（image_generate 没有项目也无法把图层写盘）。
 5. 标准流程：prepare.py → 写 shot/plan.json → gen_layers.py shot --dry-run --json 取任务清单 → 逐层用 image_generate 写入 shot/layers/raw/<name>.png → align.py → 编辑 scene.json → render.py。也可以让 Python 直连：设置 IMAGE_API_PROTOCOL / IMAGE_API_BASE_URL / IMAGE_API_KEY / IMAGE_API_MODEL 后运行 gen_layers.py shot。
 6. 默认输出 shot/out/live.mp4（约 2 秒、30fps、H.264），只有明确要求循环时才 loop；不要调用未随包提供的 make_live.py / Apple Live Photo。`;
 

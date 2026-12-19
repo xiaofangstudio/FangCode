@@ -1,0 +1,16 @@
+{
+  "format": "fangcode-plugin",
+  "formatVersion": 1,
+  "id": "hello-plugin",
+  "name": "打招呼插件",
+  "version": "1.0.0",
+  "description": "示例插件：注册一个命令面板命令，点击后弹出问候。",
+  "author": "小方",
+  "priority": 100,
+  "patches": {
+    "promptAppend": "调用插件工具前先确认插件已启用。"
+  },
+  "css": "",
+  "js": "ctx.registerCommand({ id: 'hello', title: '插件：打个招呼', icon: 'sparkles', run: () => ctx.toast('你好，小方！', 'ok') });",
+  "docs": "把本文件复制到设置 → 插件 显示的 plugins 目录并重启 FangCode；按 Ctrl+K 搜索“插件：打个招呼”执行。"
+}

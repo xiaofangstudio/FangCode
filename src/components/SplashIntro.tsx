@@ -76,11 +76,38 @@ function rainbowAt(t: number) {
 function WirePlane({ className, color }: { className?: string; color: string }) {
   return (
     <svg className={className} viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <path d={WING_TOP} fill="none" stroke={color} strokeWidth="1.05" strokeLinejoin="round" />
-      <path d={WING_KEEL} fill="none" stroke={color} strokeWidth="1.05" strokeLinejoin="round" />
-      <path d={CREASE} fill="none" stroke={color} strokeWidth="0.7" strokeLinecap="round" opacity="0.85" />
+      {/* 用双层矢量描边模拟霓虹光晕，替代昂贵的 SVG filter drop-shadow */}
+      <g opacity="0.18" stroke={color} strokeLinejoin="round" strokeLinecap="round">
+        <path d={WING_TOP} fill="none" strokeWidth="2.2" />
+        <path d={WING_KEEL} fill="none" strokeWidth="2.2" />
+        <path d={CREASE} fill="none" strokeWidth="1.4" />
+      </g>
+      <g stroke={color} strokeLinejoin="round" strokeLinecap="round">
+        <path d={WING_TOP} fill="none" strokeWidth="1.05" />
+        <path d={WING_KEEL} fill="none" strokeWidth="1.05" />
+        <path d={CREASE} fill="none" strokeWidth="0.7" opacity="0.85" />
+      </g>
     </svg>
   );
+}
+
+type Pt = readonly [number, number];
+/** 预采样路径坐标，避免每帧调用 getPointAtLength 触发布局计算 */
+function sampleLine(path: SVGPathElement, len: number, n: number, map: (x: number, y: number) => Pt): Pt[] {
+  const arr: Pt[] = [];
+  for (let i = 0; i <= n; i++) {
+    const q = path.getPointAtLength(len * i / n);
+    arr.push(map(q.x, q.y));
+  }
+  return arr;
+}
+function sampleAt(arr: Pt[], p: number): Pt {
+  const u = clamp(p) * (arr.length - 1);
+  const i = Math.floor(u);
+  const f = u - i;
+  const a = arr[i];
+  const b = arr[Math.min(arr.length - 1, i + 1)];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f] as const;
 }
 
 export function SplashIntro({ dark }: { dark: boolean }) {
@@ -110,7 +137,14 @@ export function SplashIntro({ dark }: { dark: boolean }) {
     write.volume = 0.85; wind.volume = 0.9;
     const t1 = window.setTimeout(() => { if (!cancelled) void write.play().catch(() => {}); }, 120);
     const t2 = window.setTimeout(() => { if (!cancelled) void wind.play().catch(() => {}); }, 1560);
-    return () => { cancelled = true; window.clearTimeout(t1); window.clearTimeout(t2); try { write.pause(); wind.pause(); } catch { /* ignore */ } };
+    return () => {
+      cancelled = true; window.clearTimeout(t1); window.clearTimeout(t2);
+      try {
+        write.pause(); wind.pause();
+        write.removeAttribute('src'); wind.removeAttribute('src');
+        write.load(); wind.load(); // 卸掉解码后的音频缓冲，开场结束立即释放
+      } catch { /* ignore */ }
+    };
   }, [motion]);
 
   useEffect(() => {
@@ -125,12 +159,17 @@ export function SplashIntro({ dark }: { dark: boolean }) {
     const wLen = wing.getTotalLength();
     const kLen = keel.getTotalLength();
     const cLen = crease.getTotalLength();
-    const hPt = (p: number) => { const q = hello.getPointAtLength(hLen * clamp(p)); return [HELLO_T.x + q.x * HELLO_T.s, HELLO_T.y + q.y * HELLO_T.s] as const; };
-    const pPt = (path: SVGPathElement, len: number, p: number) => { const q = path.getPointAtLength(len * clamp(p)); return [PLANE_T.cx + (q.x - PLANE_T.ox) * PLANE_T.s, PLANE_T.cy + (q.y - PLANE_T.oy) * PLANE_T.s] as const; };
+    const hSamples = sampleLine(hello, hLen, 220, (x, y) => [HELLO_T.x + x * HELLO_T.s, HELLO_T.y + y * HELLO_T.s] as const);
+    const planeMap = (x: number, y: number): Pt => [PLANE_T.cx + (x - PLANE_T.ox) * PLANE_T.s, PLANE_T.cy + (y - PLANE_T.oy) * PLANE_T.s] as const;
+    const wingSamples = sampleLine(wing, wLen, 90, planeMap);
+    const keelSamples = sampleLine(keel, kLen, 90, planeMap);
+    const creaseSamples = sampleLine(crease, cLen, 40, planeMap);
+    const hPt = (p: number): Pt => sampleAt(hSamples, p);
+    const pPt = (samples: Pt[], p: number): Pt => sampleAt(samples, p);
 
     const hEnd = hPt(1);
     // 光点升空 → 圆弧转弯 → 落到正中纸飞机的翼尖（与舞台垂直中线 450 对齐）
-    const apex = pPt(wing, wLen, 0);
+    const apex = pPt(wingSamples, 0);
     const travelP0 = hEnd;
     const travelP1 = [hEnd[0], 360] as const;
     const c1 = [hEnd[0], 290] as const;
@@ -152,7 +191,7 @@ export function SplashIntro({ dark }: { dark: boolean }) {
       el.style.strokeDashoffset = v;
       if (gl) gl.style.strokeDashoffset = v;
       const o = visible ? '1' : '0';
-      el.style.opacity = o; if (gl) gl.style.opacity = visible ? '0.6' : '0';
+      el.style.opacity = o; if (gl) gl.style.opacity = visible ? '0.34' : '0';
     };
 
     // 初始状态
@@ -166,95 +205,119 @@ export function SplashIntro({ dark }: { dark: boolean }) {
 
     const t0 = performance.now();
     let raf = 0;
+    let doorsDone = false;
+    let rigHidden = false;
+    let lastHelloHidden = true;
+    let lastSparkHidden = true;
     const frame = (now: number) => {
       const t = now - t0;
 
       // ① hello 写字 / 收尾
-      if (t < T_WRITE0) { setDash(hello, helloGlow, 1, false); }
-      else if (t < T_WRITE1) {
+      if (t < T_WRITE0) {
+        if (!lastHelloHidden) { setDash(hello, helloGlow, 1, false); lastHelloHidden = true; }
+      } else if (t < T_WRITE1) {
+        lastHelloHidden = false;
         const p = easeInOutSine((t - T_WRITE0) / (T_WRITE1 - T_WRITE0));
         setDash(hello, helloGlow, 1 - p, true);
       } else if (t < T_RET1) {
-        // 加速吸入末尾光点，起步不打顿
         const p = (t - T_RET0) / (T_RET1 - T_RET0);
         setDash(hello, helloGlow, -(p * (2 - p)), true);
-      } else { setDash(hello, helloGlow, -1, false); }
+      } else if (!lastHelloHidden) { setDash(hello, helloGlow, -1, false); lastHelloHidden = true; }
 
       // ② 纸飞机线稿描边（多笔快速 + 瞬移）
-      wing.style.opacity = t < T_WING0 ? '0' : '1';
-      keel.style.opacity = t < T_KEEL0 ? '0' : '1';
-      crease.style.opacity = t < T_CREASE0 ? '0' : '0.85';
+      if (t >= T_WING0 && wing.style.opacity !== '1') wing.style.opacity = '1';
+      if (t >= T_KEEL0 && keel.style.opacity !== '1') keel.style.opacity = '1';
+      if (t >= T_CREASE0 && crease.style.opacity !== '0.85') crease.style.opacity = '0.85';
       if (t < T_WING0) { wing.style.strokeDashoffset = '1'; }
       else if (t < T_WING1) { wing.style.strokeDashoffset = String(1 - clamp((t - T_WING0) / (T_WING1 - T_WING0))); }
-      else { wing.style.strokeDashoffset = '0'; }
+      else if (wing.style.strokeDashoffset !== '0') { wing.style.strokeDashoffset = '0'; }
       if (t < T_KEEL0) { keel.style.strokeDashoffset = '1'; }
       else if (t < T_KEEL1) { keel.style.strokeDashoffset = String(1 - clamp((t - T_KEEL0) / (T_KEEL1 - T_KEEL0))); }
-      else { keel.style.strokeDashoffset = '0'; }
+      else if (keel.style.strokeDashoffset !== '0') { keel.style.strokeDashoffset = '0'; }
       if (t < T_CREASE0) { crease.style.strokeDashoffset = '1'; }
       else if (t < T_CREASE1) { crease.style.strokeDashoffset = String(1 - clamp((t - T_CREASE0) / (T_CREASE1 - T_CREASE0))); }
-      else { crease.style.strokeDashoffset = '0'; }
+      else if (crease.style.strokeDashoffset !== '0') { crease.style.strokeDashoffset = '0'; }
 
       // ③ 填色：快速渐显 / 平滑渐隐（颜色直接浮现，无额外飞行物）
       let fill = 0;
       if (t >= T_FILL0 && t < T_FILL1) fill = easeOutCubic((t - T_FILL0) / (T_FILL1 - T_FILL0));
       else if (t >= T_FILL1 && t < T_UNFILL0) fill = 1;
       else if (t >= T_UNFILL0 && t < T_UNFILL1) fill = 1 - easeInOutSine((t - T_UNFILL0) / (T_UNFILL1 - T_UNFILL0));
-      fTop.style.opacity = String(fill);
-      fKeel.style.opacity = String(fill);
-      fShade.style.opacity = String(fill * 0.16);
+      if (t >= T_FILL0 && t < T_UNFILL1) {
+        fTop.style.opacity = String(fill);
+        fKeel.style.opacity = String(fill);
+        fShade.style.opacity = String(fill * 0.16);
+      }
 
-      // ④ 光点状态
-      let sx = hEnd[0], sy = hEnd[1], ss = 0, sOp = 1, sw = 1;
-      if (t < T_WRITE0) { sOp = 0; }
-      else if (t < T_WRITE1) {
-        const p = easeInOutSine((t - T_WRITE0) / (T_WRITE1 - T_WRITE0));
-        const [x, y] = hPt(p); sx = x; sy = y; ss = 1; sw = p;
-      } else if (t < T_GO0) {
-        // 收成末尾的光点：轻微呼吸 + 收尾时变小
-        const q = clamp((t - T_RET0) / (T_RET1 - T_RET0));
-        ss = lerp(1, 0.84, easeInOutQuad(q)) * (1 + 0.07 * Math.sin((t - T_RET1) / 90));
-        sw = 1;
-      } else if (t < T_GO1) {
-        const u = (t - T_GO0) / (T_GO1 - T_GO0);
-        const [x, y] = travelPoint(u); sx = x; sy = y; ss = lerp(0.84, 0.64, easeOutCubic(u)); sw = 1;
-      } else if (t < T_WING1) {
-        const p = clamp((t - T_WING0) / (T_WING1 - T_WING0));
-        const [x, y] = pPt(wing, wLen, p); sx = x; sy = y; ss = 0.64; sw = 0.35 + 0.65 * p;
-      } else if (t < T_KEEL1) {
-        const p = clamp((t - T_KEEL0) / (T_KEEL1 - T_KEEL0));
-        const [x, y] = pPt(keel, kLen, p); sx = x; sy = y; ss = 0.64; sw = 0.55 + 0.45 * p;
-      } else if (t < T_CREASE1) {
-        const p = clamp((t - T_CREASE0) / (T_CREASE1 - T_CREASE0));
-        const [x, y] = pPt(crease, cLen, p); sx = x; sy = y; ss = 0.6; sw = 0.95;
-      } else if (t < T_CREASE1 + 130) {
-        // 收笔后光点直接融进填色里（与填色渐显交叠，不单独停驻）
-        const k = (t - T_CREASE1) / 130;
-        sx = apex[0]; sy = apex[1]; ss = lerp(0.6, 0.2, k); sOp = 1 - k; sw = 1;
-      } else { sOp = 0; }
-      spark.setAttribute('transform', `translate(${sx.toFixed(2)} ${sy.toFixed(2)}) scale(${ss.toFixed(3)})`);
-      spark.setAttribute('opacity', sOp.toFixed(3));
-      spark.style.color = rainbowAt(sw);
+      // ④ 光点状态：只在光点可见的阶段更新
+      if (t >= T_WRITE0 && t < T_CREASE1 + 130) {
+        let sx = hEnd[0], sy = hEnd[1], ss = 0, sOp = 1, sw = 1;
+        if (t < T_WRITE1) {
+          const p = easeInOutSine((t - T_WRITE0) / (T_WRITE1 - T_WRITE0));
+          const [x, y] = hPt(p); sx = x; sy = y; ss = 1; sw = p;
+        } else if (t < T_GO0) {
+          // 收成末尾的光点：轻微呼吸 + 收尾时变小
+          const q = clamp((t - T_RET0) / (T_RET1 - T_RET0));
+          ss = lerp(1, 0.84, easeInOutQuad(q)) * (1 + 0.07 * Math.sin((t - T_RET1) / 90));
+          sw = 1;
+        } else if (t < T_GO1) {
+          const u = (t - T_GO0) / (T_GO1 - T_GO0);
+          const [x, y] = travelPoint(u); sx = x; sy = y; ss = lerp(0.84, 0.64, easeOutCubic(u)); sw = 1;
+        } else if (t < T_WING1) {
+          const p = clamp((t - T_WING0) / (T_WING1 - T_WING0));
+          const [x, y] = pPt(wingSamples, p); sx = x; sy = y; ss = 0.64; sw = 0.35 + 0.65 * p;
+        } else if (t < T_KEEL1) {
+          const p = clamp((t - T_KEEL0) / (T_KEEL1 - T_KEEL0));
+          const [x, y] = pPt(keelSamples, p); sx = x; sy = y; ss = 0.64; sw = 0.55 + 0.45 * p;
+        } else if (t < T_CREASE1) {
+          const p = clamp((t - T_CREASE0) / (T_CREASE1 - T_CREASE0));
+          const [x, y] = pPt(creaseSamples, p); sx = x; sy = y; ss = 0.6; sw = 0.95;
+        } else {
+          // 收笔后光点直接融进填色里（与填色渐显交叠，不单独停驻）
+          const k = (t - T_CREASE1) / 130;
+          sx = apex[0]; sy = apex[1]; ss = lerp(0.6, 0.2, k); sOp = 1 - k; sw = 1;
+        }
+        spark.setAttribute('transform', `translate(${sx.toFixed(2)} ${sy.toFixed(2)}) scale(${ss.toFixed(3)})`);
+        spark.setAttribute('opacity', sOp.toFixed(3));
+        spark.style.color = rainbowAt(sw);
+      } else if (t >= T_CREASE1 + 130 && !lastSparkHidden) {
+        spark.setAttribute('opacity', '0');
+        lastSparkHidden = true;
+      }
 
-      // ⑤ 线稿门户：单线稿向纵深复制一排同心彩虹霓虹门
-      const fan = clamp((t - T_FAN0) / (T_FAN1 - T_FAN0));
-      doorRefs.current.forEach((d, i) => {
-        if (!d) return;
-        if (t < T_FAN0) { d.style.opacity = '0'; d.style.transform = `translate3d(0,0,${FIRST_Z}px)`; return; }
-        const local = clamp((fan * 1.0 - i * 0.055) / 0.62);
-        const e = easeOutCubic(local);
-        const z = FIRST_Z - i * STEP * e;
-        d.style.transform = `translate3d(0,0,${z.toFixed(1)}px)`;
-        d.style.opacity = String(clamp(e * 1.8));
-      });
+      // ⑤ 线稿门户：单线稿向纵深复制一排同心彩虹霓虹门（未开始复制前完全跳过，避免全程无效改样式）
+      if (t >= T_FAN0 && t < T_FAN1) {
+        const fan = clamp((t - T_FAN0) / (T_FAN1 - T_FAN0));
+        doorRefs.current.forEach((d, i) => {
+          if (!d) return;
+          const local = clamp((fan * 1.0 - i * 0.055) / 0.62);
+          const e = easeOutCubic(local);
+          const z = FIRST_Z - i * STEP * e;
+          d.style.transform = `translate3d(0,0,${z.toFixed(1)}px)`;
+          d.style.opacity = String(clamp(e * 1.8));
+        });
+      } else if (t >= T_FAN1 && !doorsDone) {
+        doorRefs.current.forEach((d, i) => {
+          if (!d) return;
+          d.style.transform = `translate3d(0,0,${FIRST_Z - i * STEP}px)`;
+          d.style.opacity = '1';
+        });
+        doorsDone = true;
+      }
       // hero 线稿在复制开始时快速融进第一道红门
-      const heroFade = 1 - clamp((t - T_FAN0) / 190);
-      hero.style.opacity = String(t < T_FAN0 ? 1 : heroFade);
+      if (t >= T_FAN0) {
+        const heroFade = 1 - clamp((t - T_FAN0) / 190);
+        hero.style.opacity = String(heroFade);
+      }
 
-      // ⑥ 镜头推进：先略慢、后持续加速到越来越快（非线性）
-      const push = clamp((t - T_PUSH0) / (T_PUSH1 - T_PUSH0));
-      rig.style.transform = `translate3d(0,0,${(PUSH_Z * pushEase(push)).toFixed(1)}px)`;
+      // ⑥ 镜头推进：只在推进阶段写 transform
+      if (t < T_PUSH0) { /* 镜头尚未推进，保持初始位置不动 */ }
+      else if (t < T_FLASH_PEAK) {
+        const push = clamp((t - T_PUSH0) / (T_PUSH1 - T_PUSH0));
+        rig.style.transform = `translate3d(0,0,${(PUSH_Z * pushEase(push)).toFixed(1)}px)`;
+      }
 
-      // ⑦ 穿门白场：只剩最后一道门时加速泛白到 100% 白 → 瞬时褪掉（主界面从白场里快速渐显浮出）
+      // ⑦ 穿门白场：只剩最后一道门时加速泛白到 100% 白 → 瞬时褪掉
       let fl = 0;
       if (t >= T_FLASH0 && t < T_FLASH_PEAK) {
         const u = (t - T_FLASH0) / (T_FLASH_PEAK - T_FLASH0);
@@ -265,14 +328,18 @@ export function SplashIntro({ dark }: { dark: boolean }) {
         const u = (t - T_WHITE_HOLD) / (T_FLASH1 - T_WHITE_HOLD);
         fl = Math.pow(1 - u, 3.0);
       }
-      flash.style.opacity = String(fl);
-      // 纯白已经完全盖住时才撤下纵深线框，避免任何可见硬切
-      rig.style.opacity = t >= T_FLASH_PEAK ? '0' : '1';
+      if (t >= T_FLASH0 && t < T_FLASH1) flash.style.opacity = String(fl);
+      // 纯白已经完全盖住时才撤下纵深线框
+      if (t >= T_FLASH_PEAK && !rigHidden) { rig.style.opacity = '0'; rigHidden = true; }
 
       if (t < T_FLASH1 + 20) raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      // 组件卸载后 3D 门节点与合成层随之销毁；清空引用避免残留
+      doorRefs.current = [];
+    };
   }, [motion]);
 
   if (motion === 'lite') {

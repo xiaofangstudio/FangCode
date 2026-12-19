@@ -1,7 +1,7 @@
-// FangCode · 编排核心：流式 → 思考双闸 → 工具调用（技能拦截）→ 结果回填 → 再流
+// FangCode · 编排核心：流式 → 自主思考（不设时间/token 硬闸）→ 工具调用（技能拦截）→ 结果回填 → 再流
 import { useApp, uid, type AppState } from './store';
 import { BASE_BLOCKS, SCENE_BLOCKS, SCENES, assemblePrompt, tokensOf, LIBRARY, type LibraryItem } from './prompts';
-import { compactSessionMessages, sessionContextBudget } from './context';
+import { compactSessionMessagesAI, sessionContextBudget } from './context';
 import { SKILLS, SKILL_MAP, createSkillCtx, runSkillWrappers, runPostChecks } from './skills';
 import { buildPersonaPrompt } from './persona';
 import { chatStream, type ChatMsg } from './provider';
@@ -11,15 +11,18 @@ import { estimateCost, detectVendor, SNAPSHOT_MODELS, allCatalogModels, VENDORS 
 import { matchEngines, buildEnginePrompt, type EngineHit } from './engines';
 import { openCodeModelInfo, ensureOpenCodeProvider } from './opencode';
 import { autoArtifactsFromText } from './artifacts';
+import { getPluginPromptAppend } from './plugins';
 import type { Message, ProviderConfig, Session, ToolCall } from './types';
 
 let abortCtl: AbortController | null = null;
-let abortReason: 'user' | 'token' | 'time' | 'timeout' | null = null;
-let gateTimer: number | undefined;
+let abortReason: 'user' | 'timeout' | null = null;
+
+// 规格库检索文本只做一次小写化，避免每个 Agent 步骤重复拼接与转换大段正文
+const LIB_HAY = new Map(LIBRARY.map((it) => [it.id, `${it.id} ${it.title} ${it.body}`.toLowerCase()]));
 
 export function isRunning(): boolean { return abortCtl !== null; }
 
-export function stopGeneration(reason: 'user' | 'token' | 'time' | 'timeout' = 'user'): void {
+export function stopGeneration(reason: 'user' | 'timeout' = 'user'): void {
   abortReason = reason;
   abortCtl?.abort();
 }
@@ -62,7 +65,7 @@ export function resolveSkillsForText(userText = '', s: AppState = useApp.getStat
 }
 
 /** 需要访问权限确认的工具（会改动项目文件、执行命令或改动应用自身） */
-const MUTATING_TOOLS = new Set(['fs_write', 'apply_diff', 'shell_exec', 'propose_selfmod', 'engine_create', 'clipboard_write', 'skill_extract']);
+const MUTATING_TOOLS = new Set(['fs_write', 'apply_diff', 'shell_exec', 'propose_selfmod', 'plugin_save', 'engine_create', 'clipboard_write', 'skill_extract']);
 
 function waitAccessConfirm(tool: string, args: Record<string, any>): Promise<boolean> {
   return new Promise((resolve) => {
@@ -89,9 +92,15 @@ export function autoTier(text: string): 'minimal' | 'standard' | 'deep' {
   return 'standard';
 }
 
-export function tierTokenLimit(tier: string): number {
-  return tier === 'minimal' ? 512 : tier === 'standard' ? 2000 : tier === 'deep' ? 8000 : 0;
-}
+/** 档位直接决定思考与执行策略，档位越高探索的方案越多、自检越严格 */
+export const TIER_HINTS: Record<string, string> = {
+  minimal: '轻度：直接处理，目标是可靠且迅速地给结果；不做多方案发散，只在动手前确认关键约束，完成后做一次必要检查。',
+  standard: '中：先理清目标、约束与验收标准，比较 1–2 个可行思路后再执行，完成后验证结果并修正明显问题。',
+  deep: '高：先列出至少 3 个实质不同的方案/解法，从成品上限、可行性、风险与工作量逐项比较，选最优路线；执行中主动补齐边界与细节，完成后从正确性、视觉与体验、性能、可维护性做完整自检并修正不足。',
+  unlimited: '极高：至少从 4 个不同视角/方案探索（含一个最大上限方案与一个稳健方案），选成品上限最高且可落地的路线；主动发现并补全用户没明说但决定档次的细节，完成后进行对抗式自检，发现短板继续迭代。',
+  max: '最高：把成品上限放在首位，不因默认保守而砍效果；先盘点自身能力与可用工具，寻找能达到最高完成度的专业路径，多方案比较后宁可多步实现也不交半成品，完成后按同场景顶尖标准逐项打磨到没有明显短板。',
+  ultra: 'Ultra：以做出让用户惊叹的成品为唯一目标；最大化利用可用工具、环境与时间，做多方案比较、多轮实现—自检—打磨迭代，主动提升真实感、交互深度、细节与完成度，绝不退回最小演示或静态占位；输出前最后再问自己一遍还有哪里能明显提升并补上。',
+};
 
 function selectSceneBlocks(text: string): string[] {
   let best: string[] = [];
@@ -108,18 +117,19 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
   const s = useApp.getState();
   const activeSkills = resolveSkillsForText(userText, s);
   const skillInjections = SKILLS.filter((k) => activeSkills.has(k.id)).map((k) => ({ id: k.id, name: k.name, text: s.promptOverrides[`skill:${k.id}`] ?? k.inject ?? '' })).filter((x) => x.text.trim());
-  const sceneBlocks = selectSceneBlocks(userText).slice(0, 2);
+  // 有场景优先补场景：命中场景时完整带上该场景的全部工作流板块，再按需补规格库
+  const sceneBlocks = selectSceneBlocks(userText).slice(0, 3);
   const blockIds = [...BASE_BLOCKS.map((b) => b.id), ...sceneBlocks];
   const matchedScene = SCENES.find((sc) => sc.blocks[0] === sceneBlocks[0])?.name ?? '通用';
   // 提示词库按需选装：meta 常驻；FangCode UI 规格与 intent/code/work/life/feature/assets 条目按本句关键词打分选装，控制 token
   const wsRoot = String(s.workspaceRoot || '').replace(/[\\/]+$/, '');
   const isFangCodeRepo = /(^|[\\/])fangcode$/i.test(wsRoot);
-  const uiRelevant = /界面|样式|按钮|颜色|主题|布局|图标|字号|面板|弹窗|卡片|顶栏|底栏|输入坞|状态栏|工具|思考|语音|技能|模型选择|侧边栏|侧栏|小方|上下文|压缩|摘要|任务清单|todo|成果|图表|创作工作台|a2a|协作|所有权|权限|mcp|引擎|热力图|术语|素材|提示词|设置|git|对话|页面|视觉|交互|动画/i.test(userText);
+  const uiRelevant = /界面|样式|按钮|颜色|主题|布局|图标|字号|面板|弹窗|卡片|顶栏|底栏|输入坞|状态栏|工具|思考|语音|技能|模型选择|侧边栏|侧栏|小方|上下文|压缩|摘要|任务清单|todo|成果|图表|创作工作台|a2a|协作|所有权|权限|mcp|引擎|热力图|术语|素材|提示词|设置|git|对话|页面|视觉|交互|动画|插件|plugin|\.plu/i.test(userText);
   const libText: string[] = [];
   const clean = userText.toLowerCase();
   const grams = Array.from({ length: Math.max(0, clean.length - 1) }, (_, i) => clean.slice(i, i + 2)).filter((g) => /[\u4e00-\u9fa5a-z0-9]{2}/.test(g));
   const scoreOf = (it: { id: string; title: string; body: string }) => {
-    const hay = `${it.id} ${it.title} ${it.body}`.toLowerCase();
+    const hay = LIB_HAY.get(it.id) ?? `${it.id} ${it.title} ${it.body}`.toLowerCase();
     let score = 0;
     for (const g of grams) if (hay.includes(g)) score++;
     if (it.id === 'ui-shell' || it.id === 'ui-theme' || it.id === 'base-composer') score += 2;
@@ -144,7 +154,7 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
     ['work', /报告|汇报|计划|排期|方案|对比|需求|邮件|通知|总结|整理/i, 360],
     ['life', /写|文章|小说|文案|旅行|行程|健康|学习|选购|买|规划/i, 360],
     ['assets', /素材|字体|图标|音效|音乐|视频|版权|许可|来源|作者|credits/i, 520],
-    ['feature', /上下文|压缩|摘要|成果|图表|报告|a2a|协作|工具所有权|todo|任务清单|思考|队列|附件|引擎|harness|技能/i, 520],
+    ['feature', /上下文|压缩|摘要|成果|图表|报告|a2a|协作|工具所有权|todo|任务清单|思考|队列|附件|引擎|harness|技能|插件|plugin|\.plu/i, 620],
   ];
   for (const [cat, re, budget] of catRules) {
     if (!re.test(userText)) continue;
@@ -178,6 +188,10 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
     const engText = buildEnginePrompt(hits);
     if (engText) assembled.text += `\n\n${engText}`;
   }
+  // 插件扩展：启动时加载且启用的 .plu 插件按优先级追加到系统提示词末尾
+  const pluginText = getPluginPromptAppend();
+  if (pluginText) assembled.text += `\n\n${pluginText}`;
+  assembled.text += `\n\n## 交付前自检\n- 关键事实来自实际读到的文件、工具输出或运行结果，不是凭印象猜测。\n- 改动已真实构建/测试/运行或检查渲染验证；失败已修正，未验证的部分不宣称完成。\n- 只影响目标范围；公共层改动已同步全部同类调用点。\n- 涉及界面时已对照多个页面/弹窗检查：设计系统、材质、组件形态、圆角间距与配色统一，无孤立风格和花哨撞色。\n- 最终回复直接给结论、证据、改动路径与剩余风险，不贴过程流水账。`;
   return { text: assembled.text, sections: assembled.sections, blockIds, sceneName: matchedScene };
 }
 
@@ -185,25 +199,27 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
 function sessionToChatMsgs(session: Session, system: string, settings?: { maxContext: number; compressThreshold: number }): ChatMsg[] {
   const out: ChatMsg[] = [{ role: 'system', content: system }];
   if (session.contextSummary?.trim()) out.push({ role: 'system', content: `【已压缩的历史上下文】\n${session.contextSummary.trim()}` });
-  const clamp = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}\n…[已截断 ${s.length - max} 字]` : s);
+  const budget = (settings ? sessionContextBudget(settings) : 262144) + 4000;
+  // 单条消息/工具结果的上限随上下文预算放大，避免大窗口模型仍被 4 万字小截断卡住
+  const perMsgChars = Math.max(40000, Math.min(1_600_000, Math.floor(budget * 1.6 * 0.45)));
+  const clamp = (s: string, max = perMsgChars) => (s.length > max ? `${s.slice(0, max)}\n…[已截断 ${s.length - max} 字]` : s);
   const covered = Math.min(session.messages.length, Math.max(0, session.contextCompactedCount ?? 0));
   // 以「轮」为单位保留上下文：带工具调用的 assistant 与它的所有 tool 结果必须同进同出，避免孤立的 tool 消息导致接口报错
   const units: ChatMsg[][] = [];
   for (const m of session.messages.slice(covered)) {
-    if (m.role === 'user') units.push([{ role: 'user', content: clamp(m.content, 8000) }]);
+    if (m.role === 'user') units.push([{ role: 'user', content: clamp(m.content) }]);
     else if (m.role === 'assistant') {
       if (m.error && !m.content && !m.toolCalls?.length) continue;
       if (m.toolCalls?.length) {
         const unit: ChatMsg[] = [{ role: 'assistant', content: m.content || '', toolCalls: m.toolCalls.map((c) => ({ id: c.id, name: c.name, args: c.args })) }];
         for (const c of m.toolCalls) {
-          if (c.result !== undefined) unit.push({ role: 'tool', content: clamp(c.result, 12000), toolCallId: c.id, toolName: c.name });
+          if (c.result !== undefined) unit.push({ role: 'tool', content: clamp(c.result), toolCallId: c.id, toolName: c.name });
         }
         units.push(unit);
-      } else if (m.content) units.push([{ role: 'assistant', content: clamp(m.content, 12000) }]);
+      } else if (m.content) units.push([{ role: 'assistant', content: clamp(m.content) }]);
     }
   }
   // 安全阀：正常已在 runLoop 前完成摘要压缩；这里仅在单轮极端超长时兜底，近期工具结论完整保留
-  const budget = (settings ? sessionContextBudget(settings) : 12000) + 4000;
   const kept: ChatMsg[][] = [];
   let used = 0;
   for (let i = units.length - 1; i >= 0; i--) {
@@ -338,34 +354,34 @@ async function runLoop(sid: string): Promise<void> {
   const skillCtx = createSkillCtx();
   const artCountAtStart = useApp.getState().artifacts.length;
   try {
-    for (let step = 0; step < 8; step++) {
+    for (let step = 0; ; step++) {
       const s = useApp.getState();
       let session = s.sessions.find((x) => x.id === sid);
       if (!session) break;
-      // 自动上下文压缩：达到预算阈值时把旧消息归并为结构化摘要，保留近期原文与工具结论
-      const compacted = compactSessionMessages(session, s.settings);
+      // 自动上下文压缩：达到阈值时由当前模型生成紧凑摘要（失败回退本地摘要），保留近期原文与工具结论
+      const compacted = await compactSessionMessagesAI(session, s.settings, { signal: controller.signal });
+      if (controller.signal.aborted) break;
       if (compacted.changed) {
         const patch = { contextSummary: compacted.summary, contextCompactedCount: compacted.compactedCount, contextCompactedAt: Date.now(), contextCompactedTokens: compacted.afterTokens };
         useApp.getState().updateSession(sid, patch);
         session = { ...session, ...patch };
-        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `上下文压缩：${compacted.count} 条旧消息归并为摘要（约 ${compacted.beforeTokens}→${compacted.afterTokens} tok）` });
+        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `${compacted.usedAI ? 'AI ' : ''}上下文压缩：${compacted.count} 条旧消息归并为摘要（约 ${compacted.beforeTokens}→${compacted.afterTokens} tok）` });
       }
       const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
       const userText = lastUser?.content ?? '';
-      const sys = buildSystemPrompt(userText, session);
       const fast = !!s.settings.fastMode;
-      const sysText = fast ? `${sys.text}\n\n【高速模式已开启】优先直接给结论、压缩思考与铺垫；客户端按 2× 速度流式呈现，用量按 2× 记录。` : sys.text;
+      // 思考档位只作为深度提示，不截断 token、不设时长上限
+      let tier = s.settings.thinkingTier;
+      if (s.settings.autoTier && (tier === 'standard' || tier === 'minimal')) {
+        const auto = autoTier(userText);
+        tier = auto === 'minimal' ? 'minimal' : auto === 'deep' ? 'deep' : tier;
+      }
+      const sys = buildSystemPrompt(userText, session);
+      const sysText = `${sys.text}\n\n【思考档位】${TIER_HINTS[tier] ?? TIER_HINTS.standard}。客户端不设思考 token 上限、也不设思考时长上限，由你自主判断何时结束思考，但档位要求的多方案比较与自检必须实际完成。${fast ? '\n\n【高速模式已开启】优先直接给结论、减少无效铺垫，不降低任务完成度与当前档位要求。' : ''}`;
       const chatMsgs = sessionToChatMsgs(session, sysText, s.settings);
       const provider = s.providers.find((p) => p.id === s.activeProviderId) ?? s.providers[0];
       const activeSkills = resolveSkillsForText(userText, s);
       skillCtx.skillOn = (id) => activeSkills.has(id);
-
-      // 思考档位与闸值
-      let tier = s.settings.thinkingTier;
-      const isUncappedTier = (t: string) => t === 'unlimited' || t === 'max' || t === 'ultra';
-      if (s.settings.autoTier) { const auto = autoTier(userText); tier = auto === 'minimal' && !isUncappedTier(s.settings.thinkingTier) ? 'minimal' : auto === 'deep' ? 'deep' : s.settings.thinkingTier; }
-      const tokenLimit = isUncappedTier(tier) ? 0 : (tierTokenLimit(tier) || s.settings.thinkingTokenLimit);
-      const timeLimitMs = s.settings.thinkingTimeLimitSec * 1000;
 
       const asstId = uid('m_');
       const startedAt = Date.now();
@@ -386,30 +402,33 @@ async function runLoop(sid: string): Promise<void> {
       const patch = (p: Partial<Message>) => useApp.getState().updateMessage(sid, asstId, p);
       const thinkState = asst.thinking!;
       let tokensIn = 0, tokensOut = 0;
-
-      // 时长闸 + token 闸（先到先停）
-      let gateFired = false;
-      if (gateTimer) window.clearInterval(gateTimer);
-      gateTimer = window.setInterval(() => {
-        const cur = useApp.getState().sessions.find((x) => x.id === sid)?.messages.find((m) => m.id === asstId);
-        if (!cur?.thinking?.active) return;
-        if (timeLimitMs > 0 && Date.now() - thinkState.startedAt >= timeLimitMs) {
-          gateFired = true; stopGeneration('time');
-        }
-      }, 200);
+      // 流式增量按 50ms 合批刷新界面：避免每个 token 都触发 React 全树重渲染与选择器扫描
+      let streamPatchTimer: number | null = null;
+      let lastStreamFlush = 0;
+      const cancelStreamPatch = () => { if (streamPatchTimer !== null) { window.clearTimeout(streamPatchTimer); streamPatchTimer = null; } };
+      const flushStreamPatch = () => {
+        cancelStreamPatch();
+        lastStreamFlush = Date.now();
+        patch({ content: textAcc, thinking: { ...thinkState } });
+      };
+      const scheduleStreamPatch = () => {
+        if (streamPatchTimer !== null) return;
+        const wait = 50 - (Date.now() - lastStreamFlush);
+        if (wait <= 0) flushStreamPatch();
+        else streamPatchTimer = window.setTimeout(flushStreamPatch, wait);
+      };
 
       try {
         const stream = chatStream({
           provider, model: s.activeModel, messages: chatMsgs, tools: [...toolSchemas(undefined, userText), ...connectorTools().map((t) => ({ type: 'function' as const, function: { name: t.name, description: t.description.length > 78 ? t.description.slice(0, 76) + '…' : t.description, parameters: { type: 'object', properties: t.params.properties, required: t.params.required ?? [] } } }))],
-          temperature: s.settings.temperature, topP: s.settings.topP, signal: controller.signal, fast,
+          temperature: s.settings.temperature, topP: s.settings.topP, signal: controller.signal, fast, thinkingTier: tier,
         });
         for await (const ev of stream) {
           if (ev.type === 'reasoning') {
             if (thinkState.active) {
               thinkState.text += ev.delta;
               thinkState.tokens = Math.max(thinkState.tokens, tokensOf(thinkState.text));
-              if (tokenLimit > 0 && thinkState.tokens > tokenLimit && !gateFired) { gateFired = true; stopGeneration('token'); break; }
-              patch({ thinking: { ...thinkState } });
+              scheduleStreamPatch();
             }
           } else if (ev.type === 'text') {
             if (thinkState.active) {
@@ -417,14 +436,16 @@ async function runLoop(sid: string): Promise<void> {
               thinkState.summary = thinkState.text.trim().slice(0, 140) + (thinkState.text.trim().length > 140 ? '…' : '');
             }
             textAcc += ev.delta;
-            patch({ content: textAcc, thinking: { ...thinkState } });
+            scheduleStreamPatch();
           } else if (ev.type === 'tool_call') {
             if (thinkState.active) {
               thinkState.active = false; thinkState.endedAt = Date.now();
               thinkState.summary = thinkState.text.trim().slice(0, 140);
             }
             toolCalls.push({ id: ev.id, name: ev.name, args: ev.args, status: 'pending' });
-            patch({ toolCalls: [...toolCalls], thinking: { ...thinkState } });
+            cancelStreamPatch();
+            lastStreamFlush = Date.now();
+            patch({ content: textAcc, toolCalls: [...toolCalls], thinking: { ...thinkState } });
           } else if (ev.type === 'usage') {
             tokensIn = ev.tokensIn; tokensOut = ev.tokensOut;
           }
@@ -432,6 +453,7 @@ async function runLoop(sid: string): Promise<void> {
       } catch (err: any) {
         const isAbort = controller.signal.aborted;
         if (!isAbort) {
+          cancelStreamPatch();
           if (thinkState.active) { thinkState.active = false; thinkState.endedAt = Date.now(); thinkState.summary = thinkState.text.trim().slice(0, 140); }
           const reason = err?.message || String(err);
           const msg = reason.includes('Failed to fetch') || reason.includes('NetworkError')
@@ -441,28 +463,28 @@ async function runLoop(sid: string): Promise<void> {
           useApp.getState().pushAudit({ kind: 'tool', actor: 'FangCode', summary: `模型调用失败：${reason.slice(0, 120)}` });
           break;
         }
-      } finally {
-        if (gateTimer) { window.clearInterval(gateTimer); gateTimer = undefined; }
       }
 
+      cancelStreamPatch();
       // 收尾思考状态
       const wasActive = thinkState.active;
       if (wasActive) { thinkState.active = false; thinkState.endedAt = Date.now(); }
       if (controller.signal.aborted && abortReason) {
-        thinkState.truncatedBy = abortReason;
+        thinkState.truncatedBy = abortReason === 'user' ? 'user' : null;
         const kept = thinkState.text.trim();
-        thinkState.summary = (kept ? kept.slice(-160) : '尚未产生思考内容') + `\n（因${abortReason === 'token' ? '思考 token 上限' : abortReason === 'time' ? '思考时长上限' : abortReason === 'user' ? '用户叫停' : '超时'}截断，已保留上述已得结论摘要）`;
-        useApp.getState().pushAudit({ kind: 'thinking', actor: 'FangCode', summary: `思考被${abortReason === 'token' ? 'token 闸' : abortReason === 'time' ? '时长闸' : abortReason === 'user' ? '用户' : '超时'}截断（${thinkState.tokens} tok / ${((Date.now() - thinkState.startedAt) / 1000).toFixed(1)}s）`, model: s.activeModel, tokensIn: 0, tokensOut: tokensIn + tokensOut });
+        thinkState.summary = (kept ? kept.slice(-160) : '尚未产生思考内容') + `\n（${abortReason === 'user' ? '用户叫停' : '连接中断'}，已保留上述已得结论摘要）`;
+        useApp.getState().pushAudit({ kind: 'thinking', actor: 'FangCode', summary: `思考被${abortReason === 'user' ? '用户' : '连接中断'}叫停（${thinkState.tokens} tok / ${((Date.now() - thinkState.startedAt) / 1000).toFixed(1)}s）`, model: s.activeModel, tokensIn: 0, tokensOut: tokensIn + tokensOut });
       }
 
       // 估算 token 与费用
       if (!tokensIn) tokensIn = chatMsgs.reduce((n, m) => n + tokensOf(m.content ?? ''), 0);
       if (!tokensOut) tokensOut = tokensOf(textAcc) + (thinkState.tokens || 0);
-      const cost = estimateCost(s.activeModel, tokensIn, tokensOut) * (fast ? 2 : 1);
-      if (fast) { tokensIn *= 2; tokensOut *= 2; }
+      // 高速模式只在供应商真实支持时加速（OpenAI priority / OpenRouter 高吞吐 / 本地模拟 2×）；不再虚标 token 与费用
+      const cost = estimateCost(s.activeModel, tokensIn, tokensOut);
 
       // 执行工具
       if (toolCalls.length && !controller.signal.aborted) {
+        patch({ content: textAcc, thinking: { ...thinkState } });
         const curStore = useApp.getState();
         for (const tc of toolCalls) {
           const started = Date.now();
@@ -536,7 +558,7 @@ async function runLoop(sid: string): Promise<void> {
 
       // 用量审计（热力图数据源）
       if (tokensIn || tokensOut) {
-        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}${fast ? ' · 高速 2×' : ''}`, model: s.activeModel, tokensIn, tokensOut, cost });
+        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}${fast ? ' · 高速模式' : ''}`, model: s.activeModel, tokensIn, tokensOut, cost });
       }
 
       // 提问卡片挂起：停止循环，等用户回答后回灌

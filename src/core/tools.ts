@@ -1,6 +1,5 @@
 // FangCode · 工具注册表（文件 / 自省 / 自改 / 文本 / 多模态 / 系统）
 import { useApp, uid } from './store';
-import { proposeSelfMod } from './selfmod';
 import { buildUiTree, snapshotTokens, computeChangeHeat, computeUsageHeat } from './introspection';
 import { GLOSSARY } from './glossary';
 import { SKILL_MAP } from './skills';
@@ -13,6 +12,8 @@ import { useWorkspace } from './workspace';
 import { createSchedule, fmtDue } from './scheduler';
 import { callMcpTool, mcpCatalog } from './mcp';
 import { pushArtifact as busPushArtifact, normalizeChartSpec, chartKindLabel } from './artifacts';
+import { pluginSummaryForTool, savePluginFromSpec } from './plugins';
+import { activeTeam, useTeam } from './team';
 
 export interface ToolCtx { sessionId: string; agentName?: string; readFiles: Map<string, Set<number>>; searchedSymbols: Set<string> }
 export interface ToolResult { ok: boolean; content: string; summary?: string }
@@ -215,9 +216,9 @@ export const TOOLS: ToolDef[] = [
       catch { return fail('正则语法错误，请检查括号与转义。'); }
       const hits: { path: string; line: number; text: string }[] = [];
       for (const [path, text] of Object.entries(s.vaultFiles)) {
-        splitLines(text).forEach((l, i) => { if (re.test(l)) hits.push({ path, line: i + 1, text: l.trim().slice(0, 140) }); });
+        splitLines(text).forEach((l, i) => { if (re.test(l)) hits.push({ path, line: i + 1, text: l.trim().slice(0, 240) }); });
       }
-      return ok(J({ query: q, count: hits.length, hits: hits.slice(0, 60) }), `${hits.length} 处命中`);
+      return ok(J({ query: q, count: hits.length, returned: Math.min(300, hits.length), truncated: hits.length > 300, hits: hits.slice(0, 300) }), `${hits.length} 处命中`);
     },
   },
   {
@@ -329,9 +330,14 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'self_plugins', category: 'self', description: '读插件清单与状态。',
+    name: 'self_plugins',
+    category: 'self',
+    description: '读插件目录、已安装 .plu 插件、优先级、启停与待重启状态。',
     params: { properties: {} },
-    run: () => { const s = useApp.getState(); return ok(J({ plugins: s.audit.filter((a) => a.kind === 'selfmod' && a.summary.startsWith('插件')).map((a) => a.summary), count: 0, note: '插件机制当前为本地登记模式' })); },
+    run: () => {
+      const info = pluginSummaryForTool();
+      return ok(J({ ...info, note: 'AI 修改 FangCode 自身必须写成 .plu 插件放进独立 plugins 目录（plugin_save），禁止直接改源代码；导入/启停后在下次启动时生效，设置里可关闭但同样需重启。' }), `插件 ${(info as any).count ?? 0} 个`);
+    },
   },
   {
     name: 'self_skills', category: 'self', description: '读启用技能清单、生效层级与冲突项。',
@@ -365,7 +371,7 @@ export const TOOLS: ToolDef[] = [
     run: async (a) => {
       const skill = String(a.skill ?? '').trim();
       const root = useApp.getState().workspaceRoot;
-      if (!root) return fail('尚未选择项目：请用户在输入坞上方点「选择项目」，绑定项目文件夹后再释放内置技能。');
+      if (!root) return fail('尚未选择项目：请用户在输入坞底部点「选择项目」，绑定项目文件夹后再释放内置技能。');
       try {
         const r = await extractBuiltinSkill(skill, root);
         useApp.getState().pushAudit({ kind: 'skill', actor: 'AI', summary: `释放内置技能 ${skill} → ${r.dir}（${r.count} 个文件）`, approved: true });
@@ -385,12 +391,75 @@ export const TOOLS: ToolDef[] = [
   },
   // ===== 自改 =====
   {
-    name: 'propose_selfmod', category: 'selfmod', description: '提交自改提案：layout/tokens/icon/prompt/kernel/skill/plugin。',
-    params: { properties: { kind: { type: 'string', description: 'layout|tokens|icon|prompt|kernel|skill|plugin', enum: ['layout', 'tokens', 'icon', 'prompt', 'kernel', 'skill', 'plugin'] }, title: { type: 'string', description: '提案标题' }, reason: { type: 'string', description: '为什么改' }, payload: { type: 'object', description: '改动内容' } }, required: ['kind', 'title', 'payload'] },
-    example: '{"kind":"layout","title":"收起右栏","reason":"用户要更大主区","payload":{"rightVisible":false}}',
-    run: (a) => {
-      const r = proposeSelfMod({ kind: a.kind, title: a.title, reason: a.reason, payload: a.payload ?? {} }, 'AI');
-      return { ok: r.ok, content: J({ status: r.status, message: r.message, snapshotId: r.snapshot?.id, diff: r.snapshot?.diff }), summary: r.message };
+    name: 'propose_selfmod', category: 'selfmod', description: '提交自改；kind=plugin 时会真正写入独立 plugins 目录的 .plu 插件文件（优先用 plugin_save）。',
+    params: { properties: { kind: { type: 'string', description: 'layout|tokens|icon|prompt|kernel|skill|plugin', enum: ['layout', 'tokens', 'icon', 'prompt', 'kernel', 'skill', 'plugin'] }, title: { type: 'string', description: '提案标题' }, reason: { type: 'string', description: '为什么改' }, payload: { type: 'object', description: '改动内容；plugin 时可带 id/name/priority/patches/css/js' } }, required: ['kind', 'title', 'payload'] },
+    example: '{"kind":"plugin","title":"调整主题","reason":"用户要蓝色主题","payload":{"id":"my-theme","priority":100,"patches":{"tokens":{"signal":"#4a98f0"}}}}',
+    run: async (a) => {
+      // 所有 AI 自改都落成独立 .plu 插件（不写源代码，也不停留在内存快照）
+      try {
+        const perm = useApp.getState().settings.selfModPermission;
+        if (perm === 'readonly') return { ok: false, content: J({ status: 'rejected', message: '当前自改权限为只读，不能写入插件。' }), summary: '自改只读，插件未写入' };
+        const kind = String(a.kind || 'layout');
+        const payload = (a.payload && typeof a.payload === 'object') ? a.payload : {};
+        const base = (payload.manifest && typeof payload.manifest === 'object') ? { ...payload.manifest } : { ...payload };
+        let patches: Record<string, unknown> = {};
+        if (base.patches && typeof base.patches === 'object') patches = base.patches;
+        else if (base.layout || base.tokens || base.settings || base.icons || base.prompts || base.skills || base.toolPrefs || base.promptAppend) {
+          patches = { layout: base.layout, tokens: base.tokens, settings: base.settings, icons: base.icons, prompts: base.prompts, skills: base.skills, toolPrefs: base.toolPrefs, promptAppend: base.promptAppend };
+          Object.keys(patches).forEach((k) => { if ((patches as any)[k] === undefined) delete (patches as any)[k]; });
+        } else if (kind === 'layout') patches = { layout: payload };
+        else if (kind === 'tokens') patches = { tokens: payload };
+        else if (kind === 'icon' && payload.name) patches = { icons: { [String(payload.name)]: String(payload.svg ?? '') } };
+        else if (kind === 'prompt' && payload.id) patches = { prompts: { [String(payload.id)]: String(payload.text ?? '') } };
+        else if (kind === 'kernel') patches = { settings: payload };
+        else if (kind === 'skill' && payload.id) patches = { skills: { [String(payload.id)]: String(payload.text ?? '') } };
+        else if (kind === 'tool' && payload.name) patches = { toolPrefs: { [String(payload.name)]: { enabled: Boolean(payload.enabled) } } };
+        const spec = {
+          id: base.id || base.pluginId || `ai-${kind}-${Date.now().toString(36)}`,
+          name: base.name || a.title || 'AI 插件',
+          version: base.version || '1.0.0',
+          description: base.description || a.reason || '',
+          priority: base.priority ?? 100,
+          patches,
+          css: base.css || '',
+          js: base.js || '',
+          docs: base.docs || '',
+        };
+        const r = await savePluginFromSpec(spec, payload.apply !== false && a.kind === 'plugin' ? true : payload.apply !== false);
+        return { ok: true, content: J({ status: r.applied ? 'applied' : 'saved', message: r.applied ? '已保存为 .plu 插件并即时生效；重启后继续优先加载' : '已保存为 .plu 插件，重启 FangCode 后生效', pluginId: r.manifest.id, name: r.manifest.name, path: r.path, applied: r.applied, note: '所有 AI 自改统一落盘到 plugins 目录的 .plu 插件' }), summary: `插件「${r.manifest.name}」已保存` };
+      } catch (e: any) {
+        return { ok: false, content: J({ status: 'rejected', message: `插件保存失败：${String(e?.message ?? e).slice(0, 220)}` }), summary: '插件保存失败' };
+      }
+    },
+  },
+  {
+    name: 'plugin_save', category: 'selfmod',
+    description: '把对 FangCode 自身的修改（界面/布局/令牌/图标/提示词/技能/CSS/JS 工具）保存成 .plu 插件到独立 plugins 目录，重启后按 priority 优先加载。',
+    params: {
+      properties: {
+        id: { type: 'string', description: '插件唯一 id（字母数字点横线下划线，如 my-theme）' },
+        name: { type: 'string', description: '插件显示名' },
+        description: { type: 'string', description: '用途说明' },
+        version: { type: 'string', description: '版本号，默认 1.0.0' },
+        priority: { type: 'number', description: '优先级，越大越优先，冲突时覆盖低优先级；默认 100' },
+        patches: { type: 'object', description: '声明式补丁：layout/tokens/settings/icons/prompts/skills/toolPrefs/promptAppend' },
+        css: { type: 'string', description: '注入到全局的 CSS 文本' },
+        js: { type: 'string', description: '启动时执行的 JS 函数体，参数 ctx（app/workspace/toast/injectCss/registerTool/registerCommand/cleanup/log）' },
+        docs: { type: 'string', description: '插件说明' },
+        apply: { type: 'boolean', description: 'true（默认）写入后立即应用并生效；false 仅落盘，重启后生效' },
+      },
+      required: ['id', 'name'],
+    },
+    example: '{"id":"my-theme","name":"蓝色主题","priority":100,"patches":{"tokens":{"signal":"#4a90e2"}},"css":".topbar{border-bottom-color:#4a90e2}"}',
+    run: async (a) => {
+      try {
+        const perm = useApp.getState().settings.selfModPermission;
+        if (perm === 'readonly') return fail('当前自改权限为只读，不能写入插件。请用户在设置里切到「提案修改」或「直接修改」。');
+        const r = await savePluginFromSpec(a, a.apply !== false);
+        return ok(J({ ok: true, pluginId: r.manifest.id, name: r.manifest.name, path: r.path, priority: r.manifest.priority, applied: r.applied, note: r.applied ? '已即时应用，重启后继续从 plugins 目录加载' : '已写入插件文件，重启 FangCode 后生效；设置中可启停（停用需重启生效）' }), `插件「${r.manifest.name}」已保存`);
+      } catch (e: any) {
+        return fail(`插件保存失败：${String(e?.message ?? e).slice(0, 220)}`);
+      }
     },
   },
   // ===== 文本 =====
@@ -648,7 +717,7 @@ export const TOOLS: ToolDef[] = [
     run: () => fail('当前为浏览器运行时，无法直接截取桌面。替代方案：在 Tauri 外壳中调用 fangcode-core 的 screenshot 命令，或让用户手动截图拖入。'),
   },
   {
-    name: 'shell_exec', category: 'system', description: '受控终端：桌面版可执行白名单命令（node/npm/git/cargo/python 等），20 秒超时，cwd 为已打开的工作区文件夹。', params: { properties: { cmd: { type: 'string', description: '命令' } }, required: ['cmd'] },
+    name: 'shell_exec', category: 'system', description: '受控终端：桌面版可执行白名单命令（node/npm/git/cargo/python 等），不设超时，cwd 为已打开的工作区文件夹。', params: { properties: { cmd: { type: 'string', description: '命令' } }, required: ['cmd'] },
     run: async (a) => {
       try {
         const r = await runShellCommand(String(a.cmd), useApp.getState().workspaceRoot || undefined);
@@ -763,7 +832,7 @@ export const TOOLS: ToolDef[] = [
       return ok(J({
         ok: true, id: r.task.id, title: r.task.title, due: fmtDue(r.task.dueAt),
         dueAt: new Date(r.task.dueAt).toLocaleString('zh-CN'), repeat: r.task.repeat,
-        note: '已写入本地定时任务；应用运行时到点会自动在本会话发一轮消息，输入坞上方能看到倒计时，也能手动取消。',
+        note: '已写入本地定时任务；应用运行时到点会自动在本会话发一轮消息，输入坞上方「定时」条能看到倒计时，也能手动取消。',
       }), `已设定时任务「${r.task.title}」· ${fmtDue(r.task.dueAt)}`);
     },
   },
@@ -903,6 +972,224 @@ export const TOOLS: ToolDef[] = [
         const card = importAgentCardJSON(String(a.card_json || ''));
         return ok(J({ registered: card.name, url: card.url }), `已注册外部 Agent：${card.name}`);
       } catch (e: any) { return fail(`导入失败：${e?.message ?? e}`); }
+    },
+  },
+  // ===== Agent Team（小方的团队与对话操控）=====
+  {
+    name: 'team_list', category: 'connector',
+    description: '列出小方的所有 Agent Team、当前团队及每个团队的成员（id、姓名、职责、专长、模型）。',
+    params: { properties: {}, required: [] }, example: '{}',
+    run: async () => {
+      const { teams, activeTeamId } = useTeam.getState();
+      return ok(J({ active_team: activeTeamId, teams: teams.map((t) => ({ id: t.id, name: t.name, emoji: t.emoji, active: t.id === activeTeamId, description: t.description, members: t.members.map((m) => ({ id: m.id, name: m.name, role: m.role, skills: m.skills, model: m.model || '跟随当前' })) })) }), `${teams.length} 个团队，当前：${teams.find((t) => t.id === activeTeamId)?.name || ''}`);
+    },
+  },
+  {
+    name: 'team_switch', category: 'connector', mutating: true,
+    description: '切换小方当前使用的 Agent Team（按团队 id 或名称）。',
+    params: { properties: { team: { type: 'string', description: '团队 id 或名称' } }, required: ['team'] }, example: '{"team":"创意影像团队"}',
+    run: async (a) => {
+      const key = String(a.team || '').trim();
+      const st = useTeam.getState();
+      const t = st.teams.find((x) => x.id === key || x.name === key) || st.teams.find((x) => x.name.includes(key) && key);
+      if (!t) return fail(`找不到团队：${key}。可用：${st.teams.map((x) => x.name).join('、')}`);
+      st.setActiveTeam(t.id);
+      return ok(J({ active_team: { id: t.id, name: t.name, members: t.members.map((m) => m.name) } }), `已切换到团队：${t.name}`);
+    },
+  },
+  {
+    name: 'team_dispatch', category: 'connector',
+    description: '把一个子任务交给当前团队的指定下属（按成员 id 或姓名），用该成员的专长与模型完成并返回结果；会记录到团队协作动态。',
+    params: { properties: { member: { type: 'string', description: '成员 id 或姓名' }, task: { type: 'string', description: '子任务：写清目标、输入与期望输出' }, context: { type: 'string', description: '可选上下文' } }, required: ['member', 'task'] },
+    example: '{"member":"小审","task":"审查 src/core/team.ts 的持久化边界条件"}',
+    run: async (a) => {
+      const { activeTeam } = await import('./team');
+      const { runMemberTask } = await import('./teamRun');
+      const team = activeTeam();
+      const key = String(a.member || '').trim();
+      const m = team.members.find((x) => x.id === key || x.name === key) || team.members.find((x) => key && x.name.includes(key));
+      if (!m) return fail(`团队「${team.name}」里找不到成员：${key}。可用：${team.members.map((x) => x.name).join('、') || '无'}`);
+      try {
+        const r = await runMemberTask(team, m, String(a.task || ''), a.context ? String(a.context) : undefined);
+        return ok(r.text.slice(0, 12000), `${m.name} 已完成子任务（${(r.durMs / 1000).toFixed(1)}s）`);
+      } catch (e: any) { return fail(String(e?.message ?? e).slice(0, 200)); }
+    },
+  },
+  {
+    name: 'team_member_save', category: 'connector', mutating: true,
+    description: '在指定团队（默认当前团队）新增或更新一位下属成员：姓名、职位、头像 emoji/底色、专长标签、职责提示词、指定模型。',
+    params: { properties: { member: { type: 'string', description: '要修改的成员 id 或姓名；留空则新增' }, team: { type: 'string', description: '团队 id 或名称，默认当前团队' }, name: { type: 'string', description: '成员姓名（新增必填）' }, role: { type: 'string', description: '职位，如 代码审查员' }, emoji: { type: 'string', description: '头像 emoji，如 🛡️' }, color: { type: 'string', description: '头像底色 hex，如 #10B981' }, skills: { type: 'string', description: '专长标签，用顿号/逗号分隔' }, prompt: { type: 'string', description: '职责与工作准则' }, model: { type: 'string', description: '指定模型 id，留空跟随当前模型' } }, required: [] },
+    example: '{"name":"小测","role":"测试工程师","emoji":"🧪","skills":"单元测试、回归、边界用例","prompt":"负责测试验证，输出复现步骤与风险"}',
+    run: async (a) => {
+      const { useTeam } = await import('./team');
+      const st = useTeam.getState();
+      let team = st.teams.find((t) => t.id === st.activeTeamId) ?? st.teams[0];
+      if (a.team) {
+        const hit = st.teams.find((t) => t.id === a.team || t.name === a.team || t.name.includes(String(a.team)));
+        if (!hit) return fail(`找不到团队：${a.team}。可用：${st.teams.map((t) => t.name).join('、')}`);
+        team = hit;
+      }
+      const key = String(a.member || '').trim();
+      const existed = key ? team.members.find((m) => m.id === key || m.name === key) : undefined;
+      const skillList = Array.isArray(a.skills) ? a.skills.map((x: any) => String(x).trim()).filter(Boolean) : String(a.skills || '').split(/[、,，\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (existed) {
+        const patch: any = {};
+        if (a.name) patch.name = String(a.name).slice(0, 20);
+        if (a.role) patch.role = String(a.role).slice(0, 24);
+        if (a.prompt) patch.prompt = String(a.prompt).slice(0, 1200);
+        if (skillList.length) patch.skills = skillList.slice(0, 12);
+        if (a.model !== undefined) patch.model = a.model ? String(a.model) : undefined;
+        if (a.emoji || a.color) patch.avatar = { ...existed.avatar, ...(a.emoji ? { kind: 'emoji', value: String(a.emoji).slice(0, 4) } : {}), ...(a.color ? { color: String(a.color).slice(0, 16) } : {}) };
+        st.updateMember(team.id, existed.id, patch);
+        return ok(J({ team: team.name, member: { ...existed, ...patch } }), `已更新成员：${patch.name || existed.name}`);
+      }
+      const name = String(a.name || '').trim();
+      if (!name) return fail('新增成员至少需要 name');
+      const id = st.addMember(team.id, {
+        name: name.slice(0, 20), role: String(a.role || '专员').slice(0, 24),
+        avatar: { kind: 'emoji', value: String(a.emoji || '🤖').slice(0, 4), color: String(a.color || '#00A8CC').slice(0, 16) },
+        skills: skillList.slice(0, 12), prompt: String(a.prompt || `你是「${name}」，负责${a.role || '专项任务'}。结论先行，给证据，不编造。`).slice(0, 1200),
+        model: a.model ? String(a.model) : undefined,
+      });
+      useApp.getState().toast(`已加入团队成员：${name}`, 'ok');
+      return ok(J({ team: team.name, member_id: id, name }), `已新增成员：${name}（${team.name}）`);
+    },
+  },
+  {
+    name: 'team_jobs', category: 'connector',
+    description: '查看当前或指定团队的协作动态：哪些成员在干活、已完成/失败的任务与结果摘要。',
+    params: { properties: { team: { type: 'string', description: '团队 id 或名称，默认当前团队' }, limit: { type: 'number', description: '最多返回条数，默认 8' } }, required: [] }, example: '{"limit":6}',
+    run: async (a) => {
+      const { useTeam } = await import('./team');
+      const st = useTeam.getState();
+      const team = a.team ? st.teams.find((t) => t.id === a.team || t.name === a.team || t.name.includes(String(a.team))) : st.teams.find((t) => t.id === st.activeTeamId);
+      if (!team) return fail(`找不到团队：${a.team}`);
+      const limit = Math.max(1, Math.min(30, Number(a.limit) || 8));
+      const list = st.jobs.filter((j) => j.teamId === team.id).slice(-limit).map((j) => ({ id: j.id, member: j.memberName, status: j.status, task: j.task.slice(0, 200), result: j.result ? j.result.slice(0, 1200) : undefined, startedAt: new Date(j.ts).toISOString(), durMs: j.endedAt ? j.endedAt - j.ts : undefined }));
+      return ok(J({ team: team.name, collab: st.collab, jobs: list }), `${team.name} 最近 ${list.length} 条协作记录`);
+    },
+  },
+  {
+    name: 'team_set_collab', category: 'connector', mutating: true,
+    description: '打开或关闭小方的团队协作模式（关闭后小方单干，不再自动把任务派给下属）。',
+    params: { properties: { on: { type: 'boolean', description: 'true 打开协作 / false 单干' } }, required: ['on'] }, example: '{"on":true}',
+    run: async (a) => {
+      const { useTeam } = await import('./team');
+      useTeam.getState().setCollab(a.on !== false);
+      return ok(J({ collab: a.on !== false }), a.on !== false ? '已开启团队协作模式' : '已关闭团队协作模式');
+    },
+  },  // ===== 对话操控（小方直接管理用户的会话）=====
+  {
+    name: 'chat_list', category: 'connector',
+    description: '列出用户的所有对话（会话 id、标题、消息数、是否运行中、是否置顶、更新时间）。',
+    params: { properties: {}, required: [] }, example: '{}',
+    run: async () => {
+      const s = useApp.getState();
+      const list = s.sessions.map((x) => ({ id: x.id, title: x.title, messages: x.messages.length, running: s.runningSessionId === x.id, pinned: !!x.pinned, active: x.id === s.activeSessionId, updatedAt: new Date(x.updatedAt).toISOString() }));
+      return ok(J(list), `${list.length} 个对话`);
+    },
+  },
+  {
+    name: 'chat_read', category: 'connector',
+    description: '读取指定对话（id 或省略为当前对话）的最近消息，用于汇总进展、提取上下文。',
+    params: { properties: { session_id: { type: 'string', description: '会话 id，省略读当前会话' }, limit: { type: 'number', description: '最多读取消息条数，默认 12' } }, required: [] }, example: '{"limit":10}',
+    run: async (a, ctx) => {
+      const s = useApp.getState();
+      const sid = String(a.session_id || ctx.sessionId || s.activeSessionId);
+      const sess = s.sessions.find((x) => x.id === sid || x.title === a.session_id);
+      if (!sess) return fail(`找不到对话：${sid}`);
+      const limit = Math.max(1, Math.min(40, Number(a.limit) || 12));
+      const msgs = sess.messages.slice(-limit).map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 1200), tools: (m.toolCalls || []).map((t: any) => t.name || t.function?.name).filter(Boolean).slice(0, 8) }));
+      return ok(J({ id: sess.id, title: sess.title, total: sess.messages.length, messages: msgs }), `对话「${sess.title}」共 ${sess.messages.length} 条消息`);
+    },
+  },
+  {
+    name: 'chat_create', category: 'connector', mutating: true,
+    description: '新建一个对话会话并返回会话 id；可选立即把第一条任务发给它执行。',
+    params: { properties: { title: { type: 'string', description: '对话标题' }, prompt: { type: 'string', description: '可选：立即发送的首条任务' }, run: { type: 'boolean', description: '带 prompt 时是否立即执行，默认 true' } }, required: [] }, example: '{"title":"调研对比"}',
+    run: async (a) => {
+      const s = useApp.getState();
+      const nid = s.newSession(String(a.title || '新会话').slice(0, 40));
+      let result = '';
+      if (a.prompt && a.run !== false) {
+        const { sendMessage } = await import('./engine');
+        await sendMessage(String(a.prompt), { sessionId: nid });
+      }
+      const cur = useApp.getState().sessions.find((x) => x.id === nid);
+      const last = [...(cur?.messages || [])].reverse().find((m) => m.role === 'assistant');
+      if (last) result = String(last.content || '').slice(0, 3000);
+      return ok(J({ id: nid, title: cur?.title || a.title || '新会话', reply: result || undefined }), `已新建对话：${cur?.title || a.title || '新会话'}`);
+    },
+  },
+  {
+    name: 'chat_send', category: 'connector', mutating: true,
+    description: '向指定对话（id 或省略为当前对话）发送一条消息并运行 Agent，返回最终回复摘要。',
+    params: { properties: { session_id: { type: 'string', description: '会话 id，省略为当前会话' }, text: { type: 'string', description: '要发送的消息' } }, required: ['text'] }, example: '{"session_id":"s_xxx","text":"继续完成剩余页面"}',
+    run: async (a, ctx) => {
+      const text = String(a.text || '').trim();
+      if (!text) return fail('缺少 text');
+      const s = useApp.getState();
+      const sid = String(a.session_id || ctx.sessionId || s.activeSessionId);
+      const sess = s.sessions.find((x) => x.id === sid || x.title === a.session_id);
+      if (!sess) return fail(`找不到对话：${sid}`);
+      const before = sess.messages.length;
+      const { sendMessage } = await import('./engine');
+      await sendMessage(text, { sessionId: sess.id, silent: true, consumeAttachments: false });
+      const cur = useApp.getState().sessions.find((x) => x.id === sess.id);
+      const added = (cur?.messages || []).slice(before);
+      const last = [...added].reverse().find((m) => m.role === 'assistant');
+      return ok(J({ id: sess.id, title: cur?.title, added: added.length, reply: String(last?.content || '').slice(0, 4000) }), `已向对话「${cur?.title || sess.title}」发送并完成`);
+    },
+  },
+  {
+    name: 'chat_open', category: 'connector', mutating: true,
+    description: '把指定对话切换为当前显示对话并打开对话面板。',
+    params: { properties: { session_id: { type: 'string', description: '会话 id 或标题' } }, required: ['session_id'] }, example: '{"session_id":"s_xxx"}',
+    run: async (a) => {
+      const s = useApp.getState();
+      const sess = s.sessions.find((x) => x.id === a.session_id || x.title === a.session_id);
+      if (!sess) return fail(`找不到对话：${a.session_id}`);
+      s.selectSession(sess.id); s.setPanel('sessions');
+      return ok(J({ active: sess.id, title: sess.title }), `已切换到对话：${sess.title}`);
+    },
+  },
+  {
+    name: 'chat_rename', category: 'connector', mutating: true,
+    description: '重命名指定对话。',
+    params: { properties: { session_id: { type: 'string', description: '会话 id' }, title: { type: 'string', description: '新标题' } }, required: ['session_id', 'title'] }, example: '{"session_id":"s_xxx","title":"新标题"}',
+    run: async (a) => {
+      const s = useApp.getState();
+      const sess = s.sessions.find((x) => x.id === a.session_id || x.title === a.session_id);
+      if (!sess) return fail(`找不到对话：${a.session_id}`);
+      const title = String(a.title || '').trim().slice(0, 60);
+      if (!title) return fail('缺少 title');
+      s.renameSession(sess.id, title);
+      return ok(J({ id: sess.id, title }), `已重命名为：${title}`);
+    },
+  },
+  {
+    name: 'chat_delete', category: 'connector', mutating: true,
+    description: '删除指定对话（运行中的对话不可删除）。',
+    params: { properties: { session_id: { type: 'string', description: '会话 id 或标题' } }, required: ['session_id'] }, example: '{"session_id":"s_xxx"}',
+    run: async (a) => {
+      const s = useApp.getState();
+      const sess = s.sessions.find((x) => x.id === a.session_id || x.title === a.session_id);
+      if (!sess) return fail(`找不到对话：${a.session_id}`);
+      if (s.runningSessionId === sess.id) return fail('该对话正在运行，先停止再删除');
+      s.deleteSession(sess.id);
+      return ok(J({ deleted: sess.id, title: sess.title }), `已删除对话：${sess.title}`);
+    },
+  },
+  {
+    name: 'chat_stop', category: 'connector', mutating: true,
+    description: '停止当前正在运行的对话任务。',
+    params: { properties: {}, required: [] }, example: '{}',
+    run: async () => {
+      const s = useApp.getState();
+      if (!s.runningSessionId) return ok(J({ stopped: false }), '当前没有运行中的任务');
+      const { stop } = await import('./engine');
+      stop();
+      return ok(J({ stopped: true, session_id: s.runningSessionId }), '已停止当前运行中的任务');
     },
   },
   {

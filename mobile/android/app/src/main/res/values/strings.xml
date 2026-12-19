@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">FangCode</string>
+    <string name="title_activity_main">FangCode</string>
+    <string name="package_name">studio.xiaofang.fangcode</string>
+    <string name="custom_url_scheme">studio.xiaofang.fangcode</string>
+</resources>

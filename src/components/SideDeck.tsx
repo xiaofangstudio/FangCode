@@ -202,6 +202,11 @@ function ViewerPane() {
   const [copied, setCopied] = useState(false);
   const tab = tabs.find((t) => t.id === activeId) ?? null;
   const menuWrap = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!activeId) return;
+    tabsRef.current?.querySelector<HTMLElement>('.vtab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeId, tabs.length]);
   useEffect(() => {
     if (!menuOpen) return;
     const h = (e: MouseEvent) => { if (menuWrap.current && !menuWrap.current.contains(e.target as Node)) setMenuOpen(false); };
@@ -221,7 +226,7 @@ function ViewerPane() {
   return (
     <div className="viewer" data-ui="viewer">
       <div className="v-tabs">
-        <div className="v-tabs-scroll">
+        <div className="v-tabs-scroll" ref={tabsRef} onWheel={(e) => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }}>
           {tabs.map((t) => (
             <button key={t.id} className={`vtab ${t.id === activeId ? 'on' : ''}`} onClick={() => setActive(t.id)} title={t.source}>
               <Icon name={kindIcon(t)} size={13} />
@@ -476,24 +481,61 @@ export function SideDeck() {
   const mode = useWorkspace((s) => s.deckMode);
   const tabs = useWorkspace((s) => s.tabs);
   const count = useWorkspace((s) => s.canvasItems.length);
+  const maximized = useWorkspace((s) => s.deckMaximized);
+  const peek = useWorkspace((s) => s.deckPeek);
+  const maxed = maximized && !peek;
   const setMode = useWorkspace((s) => s.setDeckMode);
   const closeDeck = useWorkspace((s) => s.closeDeck);
-  const setWidth = useWorkspace((s) => s.setDeckWidth);
-  const drag = useRef<{ sx: number; sw: number } | null>(null);
+  const drag = useRef<{ sx: number; sw: number; snapped: boolean } | null>(null);
+  const snapThreshold = () => {
+    const body = document.querySelector('.body') as HTMLElement | null;
+    const lay = useApp.getState().layout;
+    const left = !lay.leftOnRight && lay.leftVisible ? lay.leftWidth : 0;
+    const right = (lay.leftOnRight && lay.leftVisible ? lay.leftWidth : 0) + (lay.rightVisible ? lay.rightWidth : 0);
+    const avail = Math.max(360, (body?.clientWidth ?? window.innerWidth) - left - right);
+    return Math.max(320, Math.round(avail * 0.72));
+  };
 
   const onDown = (e: React.PointerEvent) => {
-    drag.current = { sx: e.clientX, sw: width };
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+    const ws = useWorkspace.getState();
+    const th = snapThreshold();
+    const isMax = ws.deckMaximized && !ws.deckPeek;
+    drag.current = { sx: e.clientX, sw: isMax ? th : ws.deckWidth, snapped: isMax };
+    document.body.classList.add('fc-resizing');
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
   };
   const onMove = (e: React.PointerEvent) => {
     const d = drag.current;
-    if (d) setWidth(d.sw + (d.sx - e.clientX));
+    if (!d) return;
+    const ws = useWorkspace.getState();
+    const th = snapThreshold();
+    const isMax = ws.deckMaximized && !ws.deckPeek;
+    const w = d.sw + (d.sx - e.clientX);
+    if (isMax) {
+      // 最大化时往右拖 resizer：缩到阈值以下就脱离最大化，侧边栏回到普通可调宽度
+      if (w < th * 0.94) {
+        const next = Math.max(320, Math.round(w));
+        ws.setDeckMaximized(false);
+        ws.setDeckWidth(next);
+        drag.current = { sx: e.clientX, sw: next, snapped: false };
+      }
+      return;
+    }
+    if (!d.snapped && w >= th) {
+      // 往左拖过阈值：自动吸附成最大化全屏，触发对话缩卡→圆点动画；继续拖动还能拉回
+      ws.setDeckMaximized(true);
+      ws.setDeckWidth(th);
+      drag.current = { sx: e.clientX, sw: th, snapped: true };
+      return;
+    }
+    ws.setDeckWidth(Math.max(320, w));
   };
-  const onUp = () => { drag.current = null; };
+  const onUp = () => { drag.current = null; document.body.classList.remove('fc-resizing'); };
 
   if (!open) return null;
   return (
-    <aside className="panel deck" style={{ width }} data-ui="side-deck">
+    <aside className={`panel deck${maxed ? ' is-max' : ''}${peek && maximized ? ' is-peek' : ''}`} style={maxed ? undefined : { width }} data-ui="side-deck" data-maximized={maxed ? '1' : '0'}>
       <div className="deck-resizer" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} data-ui="deck-resizer" />
       <div className="deck-head">
         <div className="deck-seg">
@@ -501,6 +543,18 @@ export function SideDeck() {
           <button className={mode === 'canvas' ? 'on' : ''} onClick={() => setMode('canvas')} data-ui="deck-tab-canvas"><Icon name="box" size={14} />画布{count > 0 && <span className="deck-n">{count}</span>}</button>
         </div>
         <span className="grow" />
+        <button
+          className={`v-tool ${maxed || (maximized && peek) ? 'on' : ''}`}
+          data-tip={peek && maximized ? '回到最大化' : maxed ? '还原侧边栏' : '最大化侧边栏（占满对话区）'}
+          aria-label={peek && maximized ? '回到最大化' : maxed ? '还原侧边栏' : '最大化侧边栏'}
+          data-ui="deck-maximize"
+          onClick={() => {
+            const ws = useWorkspace.getState();
+            // 对话展开（peek）期间仍处于最大化模式：点这里应直接回到最大化，而不是退出最大化
+            if (ws.deckMaximized && ws.deckPeek) { ws.setDeckPeek(false); return; }
+            ws.toggleDeckMaximized();
+          }}
+        ><Icon name={maxed ? 'minimize' : 'maximize'} size={14} /></button>
         <button className="v-tool" data-tip="收起侧边页" aria-label="收起侧边页" onClick={closeDeck}><Icon name="chevron-right" size={15} /></button>
       </div>
       {mode === 'viewer' ? <ViewerPane /> : <CanvasPane />}

@@ -51,6 +51,11 @@ fn sanitize(name: &str) -> String {
 #[tauri::command]
 fn app_info(app: tauri::AppHandle) -> serde_json::Value {
     let db = db_path(&app).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let data_root = app.path().app_data_dir().ok();
+    let data_dir = data_root.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let default_agent_dir = data_root.as_ref().map(|p| p.join("agent").to_string_lossy().to_string()).unwrap_or_default();
+    let default_prompt_dir = data_root.as_ref().map(|p| p.join("prompts").to_string_lossy().to_string()).unwrap_or_default();
+    let default_plugin_dir = data_root.as_ref().map(|p| p.join("plugins").to_string_lossy().to_string()).unwrap_or_default();
     serde_json::json!({
         "name": "FangCode",
         "version": env!("CARGO_PKG_VERSION"),
@@ -59,8 +64,64 @@ fn app_info(app: tauri::AppHandle) -> serde_json::Value {
         "shell": "tauri2",
         "core": "fangcode-core",
         "db": db,
+        "data_dir": data_dir,
+        "default_agent_dir": default_agent_dir,
+        "default_prompt_dir": default_prompt_dir,
+        "default_plugin_dir": default_plugin_dir,
         "dpapi": cfg!(windows)
     })
+}
+
+// ---------- 插件目录（.plu） ----------
+fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = d.join("plugins");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn safe_plugin_file(name: &str) -> Result<String, String> {
+    let mut base = name.trim().to_string();
+    if base.to_ascii_lowercase().ends_with(".plu") { base.truncate(base.len() - 4); }
+    let clean: String = base.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.').collect();
+    if clean.is_empty() || clean.starts_with('.') || clean.contains("..") { return Err("插件文件名非法".into()); }
+    Ok(format!("{}.plu", clean))
+}
+
+#[tauri::command]
+fn list_plugin_files(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let dir = plugins_dir(&app)?;
+    let mut out = Vec::new();
+    let rd = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("plu")) != Some(true) { continue; }
+        if let Ok(text) = fs::read_to_string(&p) {
+            let file = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let modified = p.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            out.push(serde_json::json!({ "file": file, "path": p.to_string_lossy().to_string(), "content": text, "modified": modified }));
+        }
+    }
+    out.sort_by(|a, b| a["file"].as_str().unwrap_or("").cmp(b["file"].as_str().unwrap_or("")));
+    Ok(out)
+}
+
+#[tauri::command]
+fn save_plugin_file(app: tauri::AppHandle, name: String, data: String) -> Result<String, String> {
+    let dir = plugins_dir(&app)?;
+    let file = safe_plugin_file(&name)?;
+    let path = dir.join(file);
+    fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn delete_plugin_file(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let dir = plugins_dir(&app)?;
+    let file = safe_plugin_file(&name)?;
+    let path = dir.join(file);
+    if path.exists() { fs::remove_file(path).map_err(|e| e.to_string())?; }
+    Ok(())
 }
 
 #[tauri::command]
@@ -76,6 +137,22 @@ fn store_write(app: tauri::AppHandle, name: String, data: String) -> Result<(), 
     let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     fs::write(d.join(format!("{}.json", sanitize(&name))), data).map_err(|e| e.to_string())
+}
+
+/// 保存用户数据文件：kind=agent 写记忆/缓存，kind=prompt 写提示词；dir 留空则落到应用数据目录默认子目录
+#[tauri::command]
+fn save_app_file(app: tauri::AppHandle, kind: String, dir: String, name: String, data: String) -> Result<String, String> {
+    let custom = dir.trim();
+    let base = if custom.is_empty() {
+        let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        d.join(if kind == "prompt" { "prompts" } else { "agent" })
+    } else {
+        PathBuf::from(custom)
+    };
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let target = base.join(format!("{}.json", sanitize(&name)));
+    fs::write(&target, data).map_err(|e| e.to_string())?;
+    Ok(target.to_string_lossy().to_string())
 }
 
 // ---------- kv ----------
@@ -383,25 +460,12 @@ fn run_shell(cmd: String, cwd: Option<String>, env: Option<Vec<String>>) -> Resu
     }
     if let Some(vars) = env { for kv in vars { if let Some((k, v)) = kv.split_once('=') { command.env(k.trim(), v); } } }
     command.current_dir(&workdir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if started.elapsed().as_secs() >= 20 {
-                    let _ = child.kill();
-                    return Err("命令超时（20s），已终止".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(60));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
+    let child = command.spawn().map_err(|e| e.to_string())?;
+    // 不设命令超时：编译、安装、长任务由用户随时停止，避免中途被客户端硬杀
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let clip = |b: &[u8]| -> String {
         let s = String::from_utf8_lossy(b).to_string();
-        if s.chars().count() > 6000 { s.chars().take(6000).collect::<String>() + "\n…（输出已截断）" } else { s }
+        if s.chars().count() > 30000 { s.chars().take(30000).collect::<String>() + "\n…（输出过长，建议重定向到文件后分段读取）" } else { s }
     };
     Ok(serde_json::json!({
         "code": out.status.code().unwrap_or(-1),
@@ -409,6 +473,57 @@ fn run_shell(cmd: String, cwd: Option<String>, env: Option<Vec<String>>) -> Resu
         "stderr": clip(&out.stderr),
         "cwd": workdir.to_string_lossy().to_string(),
     }))
+}
+
+#[tauri::command]
+fn terminal_exec(cmd: String, cwd: Option<String>) -> Result<serde_json::Value, String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() { return Err("命令为空".into()); }
+    let workdir = cwd.filter(|d| !d.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut command;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {}", trimmed)]);
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        command = std::process::Command::new("sh");
+        command.args(["-lc", trimmed]);
+    }
+    command.current_dir(&workdir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let out = command.output().map_err(|e| e.to_string())?;
+    let clip = |b: &[u8]| -> String {
+        let s = String::from_utf8_lossy(b).to_string();
+        if s.chars().count() > 120000 { s.chars().take(120000).collect::<String>() + "\n…（输出过长已截断）" } else { s }
+    };
+    Ok(serde_json::json!({
+        "code": out.status.code().unwrap_or(-1),
+        "stdout": clip(&out.stdout),
+        "stderr": clip(&out.stderr),
+        "cwd": workdir.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
+fn terminal_cd(cwd: Option<String>, target: String) -> Result<String, String> {
+    let base = cwd.filter(|d| !d.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let t = target.trim().trim_matches('"').trim_matches('\'');
+    if t.is_empty() || t == "~" {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map_err(|_| "找不到用户目录".to_string())?;
+        return Ok(home);
+    }
+    let p = PathBuf::from(t);
+    let next = if p.is_absolute() { p } else { base.join(p) };
+    let canon = std::fs::canonicalize(&next).map_err(|e| format!("无法进入目录：{}", e))?;
+    if !canon.is_dir() { return Err("目标不是文件夹".into()); }
+    let s = canon.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    { return Ok(s.trim_start_matches(r"\\?\").to_string()); }
+    #[cfg(not(target_os = "windows"))]
+    { Ok(s) }
 }
 
 #[tauri::command]
@@ -834,6 +949,183 @@ fn voice_stop(st: tauri::State<'_, AppState>) -> Result<bool, String> {
     Ok(true)
 }
 
+// ---------- 真实内存统计：主进程 + 全部子进程（含 WebView2）实际工作集 ----------
+#[cfg(windows)]
+fn memory_snapshot() -> serde_json::Value {
+    use std::collections::{HashMap, HashSet};
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn QueryWorkingSet(h_process: isize, pv: *mut std::ffi::c_void, cb: u32) -> i32;
+        fn QueryWorkingSetEx(h_process: isize, pv: *mut std::ffi::c_void, cb: u32) -> i32;
+    }
+    let raw_working_set = |handle: isize| -> usize {
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0, peak_working_set_size: 0, working_set_size: 0,
+            quota_peak_paged_pool_usage: 0, quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0, quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0, peak_pagefile_usage: 0,
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) } != 0;
+        if ok { pmc.working_set_size } else { 0 }
+    };
+    // 任务管理器口径的“真实内存”：专用工作集（排除多进程共享页，不再把同一份共享内存重复相加）
+    let working_set = |pid: u32| -> usize {
+        let handle = unsafe { OpenProcess(0x0400 | 0x0010 | 0x1000, 0, pid) };
+        if handle == 0 || handle == -1 { return 0; }
+        let ws_fallback = raw_working_set(handle);
+        let mut private_ws: Option<usize> = None;
+        let mut buf_size: usize = 64 * 1024;
+        while buf_size <= 32 * 1024 * 1024 {
+            let mut buf: Vec<u64> = vec![0; buf_size / 8];
+            let ok = unsafe { QueryWorkingSet(handle, buf.as_mut_ptr() as *mut std::ffi::c_void, buf_size as u32) } != 0;
+            if ok {
+                let n = buf[0] as usize;
+                if n == 0 { private_ws = Some(0); }
+                else if n < 4_000_000 {
+                    let mut ex: Vec<u64> = vec![0; n * 2];
+                    for i in 0..n {
+                        let block = buf[1 + i];
+                        let page = (block >> 12) as u64;
+                        ex[i * 2] = page << 12;
+                        ex[i * 2 + 1] = 0;
+                    }
+                    let ex_bytes = (n * 16) as u32;
+                    let ok2 = unsafe { QueryWorkingSetEx(handle, ex.as_mut_ptr() as *mut std::ffi::c_void, ex_bytes) } != 0;
+                    if ok2 {
+                        let mut private_pages: usize = 0;
+                        for i in 0..n {
+                            let attr = ex[i * 2 + 1];
+                            let valid = attr & 1 != 0;
+                            let shared = (attr >> 15) & 1 != 0;
+                            if valid && !shared { private_pages += 1; }
+                        }
+                        private_ws = Some(private_pages * 4096);
+                    }
+                }
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            if err != 24 { break; } // ERROR_BAD_LENGTH 之外直接回退
+            buf_size *= 2;
+        }
+        unsafe { CloseHandle(handle); }
+        private_ws.unwrap_or(ws_fallback)
+    };
+
+    let self_pid = std::process::id();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(0x2, 0) };
+    if snap != -1 && snap != 0 {
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0, th32_process_id: 0, th32_default_heap_id: 0, th32_module_id: 0, cnt_threads: 0,
+            th32_parent_process_id: 0, pc_pri_class_base: 0, dw_flags: 0, sz_exe_file: [0; 260],
+        };
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+        while ok {
+            let end = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]).to_ascii_lowercase();
+            let pid = entry.th32_process_id;
+            names.insert(pid, name);
+            if pid != entry.th32_parent_process_id { children.entry(entry.th32_parent_process_id).or_default().push(pid); }
+            ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snap); }
+    }
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = vec![self_pid];
+    let mut total: usize = 0;
+    let mut self_bytes: usize = 0;
+    let mut webview_bytes: usize = 0;
+    let mut process_count: usize = 0;
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) { continue; }
+        let ws = working_set(pid);
+        total += ws;
+        process_count += 1;
+        if pid == self_pid { self_bytes = ws; }
+        if names.get(&pid).map(|n| n.contains("webview")).unwrap_or(false) { webview_bytes += ws; }
+        if let Some(list) = children.get(&pid) {
+            for cid in list { if !seen.contains(cid) { stack.push(*cid); } }
+        }
+    }
+    let mut sys = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32, dw_memory_load: 0,
+        ull_total_phys: 0, ull_avail_phys: 0, ull_total_page_file: 0, ull_avail_page_file: 0,
+        ull_total_virtual: 0, ull_avail_virtual: 0, ull_avail_extended_virtual: 0,
+    };
+    let sys_ok = unsafe { GlobalMemoryStatusEx(&mut sys) } != 0;
+    serde_json::json!({
+        "totalBytes": total as u64,
+        "selfBytes": self_bytes as u64,
+        "webviewBytes": webview_bytes as u64,
+        "processCount": process_count,
+        "systemTotalBytes": if sys_ok { sys.ull_total_phys } else { 0 },
+        "systemAvailableBytes": if sys_ok { sys.ull_avail_phys } else { 0 },
+    })
+}
+
+#[cfg(not(windows))]
+fn memory_snapshot() -> serde_json::Value {
+    serde_json::json!({ "totalBytes": 0, "selfBytes": 0, "webviewBytes": 0, "processCount": 0, "systemTotalBytes": 0, "systemAvailableBytes": 0 })
+}
+
+#[tauri::command]
+async fn app_memory() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(memory_snapshot).await.map_err(|e| e.to_string())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = fangcode_core::cli_set_key(&args) {
@@ -842,7 +1134,8 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState { core: Mutex::new(None), voice: Arc::new(Mutex::new(VoiceState::default())) })
         .invoke_handler(tauri::generate_handler![
-            app_info, store_read, store_write,
+            app_info, app_memory, store_read, store_write, save_app_file,
+            list_plugin_files, save_plugin_file, delete_plugin_file,
             kv_get, kv_set,
             key_store, key_get, key_delete, key_list,
             session_upsert, session_list, session_read, session_delete,
@@ -852,6 +1145,7 @@ fn main() {
             read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file,
             save_engine_file, list_engine_files, delete_engine_file,
             pick_folder, scan_workspace, write_workspace_file, write_workspace_binary, run_shell,
+            terminal_exec, terminal_cd,
             extract_builtin_skill,
             set_fullscreen, is_fullscreen, quit_app,
             git_graph, git_show, git_action, mcp_probe, mcp_call,

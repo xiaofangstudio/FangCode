@@ -69,8 +69,7 @@ function DiffView({ call }: { call: ToolCall }) {
   );
 }
 
-export function ToolCard({ call }: { call: ToolCall }) {
-  const [open, setOpen] = useState(false);
+export function ToolCard({ call, open, onToggle }: { call: ToolCall; open: boolean; onToggle: () => void }) {
   const [now, setNow] = useState(() => Date.now());
   const live = call.status === 'running';
   useEffect(() => {
@@ -101,7 +100,7 @@ export function ToolCard({ call }: { call: ToolCall }) {
 
   return (
     <div className="tool-card" data-ui="tool-card">
-      <div className="tool-head" onClick={() => setOpen(!open)} role="button" aria-expanded={open}>
+      <div className="tool-head" onClick={onToggle} role="button" aria-expanded={open}>
         {call.status === 'ok' ? <Icon name="check" size={14} sw={2} className="tool-check" style={{ color: 'var(--signal)' }} />
           : call.status === 'error' ? <Icon name="x" size={14} sw={2} style={{ color: 'var(--error)' }} />
             : call.status === 'blocked' ? <Icon name="shield" size={14} style={{ color: 'var(--warn)' }} />
@@ -112,7 +111,7 @@ export function ToolCard({ call }: { call: ToolCall }) {
         {dur && <span className="faint" style={{ fontSize: 11 }}>{dur}</span>}
         <Icon name="chevron-right" size={14} className={`tool-chev ${open ? 'open' : ''}`} />
       </div>
-      {isDiff && hunksOf(call) && <div style={{ padding: '0 10px 10px' }}><DiffView call={call} /></div>}
+      {open && isDiff && hunksOf(call) && <div style={{ padding: '0 10px 10px' }}><DiffView call={call} /></div>}
       {imgArt?.content && (
         <div className="tool-img-wrap" data-ui="tool-image-preview">
           <img className="tool-img" src={imgArt.content} alt={imgArt.title} title="点击在右侧查看器打开" onClick={openArtifact} />

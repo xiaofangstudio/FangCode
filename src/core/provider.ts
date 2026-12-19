@@ -29,6 +29,8 @@ export interface ChatReq {
   topP: number;
   signal: AbortSignal;
   fast?: boolean;
+  /** 思考档位：官方接口映射到真实推理强度 / thinking budget，其余由系统提示词约束策略 */
+  thinkingTier?: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -66,17 +68,38 @@ function pickErrorMessage(text: string): string {
   } catch { return ''; }
 }
 
+function hostOf(base: string): string {
+  try { return new URL(base).hostname.toLowerCase(); } catch { return ''; }
+}
+function effortForTier(tier?: string): 'low' | 'medium' | 'high' | undefined {
+  if (!tier) return undefined;
+  if (tier === 'minimal') return 'low';
+  if (tier === 'standard') return 'medium';
+  return 'high';
+}
 async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   const base = req.provider.baseUrl.trim().replace(/\/$/, '');
   const url = `${base}/chat/completions`;
   const key = cleanKey(req.provider.apiKey);
+  const host = hostOf(base);
   const body: Record<string, unknown> = {
     model: req.model, messages: toOpenAIMessages(req.messages), stream: true, temperature: req.temperature, top_p: req.topP,
     stream_options: { include_usage: true },
   };
   if (req.tools.length) body.tools = safeTools(req.tools);
-  // 高速模式：OpenAI 官方接口走 priority 服务层（更快，按更高档计费）；第三方兼容接口不发送未支持字段
-  if (req.fast && /(^|\.)api\.openai\.com/i.test(base)) body.service_tier = 'priority';
+  // 高速模式：仅发送各供应商真实支持的路由参数（OpenAI 官方 priority 服务层；OpenRouter 优选高吞吐线路），不再虚标 2× 用量
+  if (req.fast) {
+    if (/(^|\.)api\.openai\.com$/.test(host)) body.service_tier = 'priority';
+    else if (/(^|\.)openrouter\.ai$/.test(host)) body.provider = { sort: 'throughput', allow_fallbacks: true };
+  }
+  // 思考档位映射到真实推理强度：仅对确认支持的官方/聚合端点发送，避免第三方兼容接口因未知字段报 400
+  if (req.thinkingTier) {
+    if (/(^|\.)api\.openai\.com$/.test(host) && /^(o[1-9]|gpt-5|gpt-6)/i.test(req.model)) {
+      body.reasoning_effort = effortForTier(req.thinkingTier);
+    } else if (/(^|\.)openrouter\.ai$/.test(host) && /(reason|thinking|o[1-9]|gpt-5|gpt-6|claude|r1)/i.test(req.model)) {
+      body.reasoning = { effort: effortForTier(req.thinkingTier) };
+    }
+  }
   const res = await fetch(url, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
   if (!res.ok || !res.body) {
     const t = await res.text().catch(() => '');
@@ -153,9 +176,14 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     }
   }
   const body: Record<string, unknown> = {
-    model: req.model, max_tokens: 4096, system: sys || undefined, messages: msgs, stream: true, temperature: req.temperature,
-    tools: req.tools.map((t) => ({ name: apiToolName(t.function.name), description: t.function.description, input_schema: t.function.parameters })),
+    model: req.model, max_tokens: 64000, system: sys || undefined, messages: msgs, stream: true, temperature: req.temperature,
   };
+  if (req.tools.length) body.tools = req.tools.map((t) => ({ name: apiToolName(t.function.name), description: t.function.description, input_schema: t.function.parameters }));
+  // Anthropic 官方端点给系统提示词打缓存标记：每轮仍需作为首条 system 发送（无状态 API），但重复前缀按缓存计费
+  if (sys && /(^|\.)api\.anthropic\.com$/.test(hostOf(url))) {
+    body.system = [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }];
+  }
+  // 注：Anthropic 扩展思考在工具多轮中需要回传 thinking 签名块，当前消息结构未持久化签名，故不注入 thinking 参数；档位由系统提示词约束实际策略。
   const res = await fetch(url, {
     method: 'POST', signal: req.signal,
     headers: { 'Content-Type': 'application/json', 'x-api-key': cleanKey(req.provider.apiKey), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
@@ -195,7 +223,7 @@ async function* ollamaStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     if (m.role === 'assistant' && m.toolCalls?.length) return { role: 'assistant', content: m.content, tool_calls: m.toolCalls.map((c) => ({ function: { name: c.name, arguments: JSON.parse(c.args || '{}') } })) };
     return { role: m.role, content: m.content };
   });
-  const res = await fetch(`${base}/api/chat`, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: req.model, messages: msgs, tools: req.tools, stream: true, options: { temperature: req.temperature, top_p: req.topP } }) });
+  const res = await fetch(`${base}/api/chat`, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: req.model, messages: msgs, ...(req.tools.length ? { tools: req.tools } : {}), stream: true, options: { temperature: req.temperature, top_p: req.topP } }) });
   if (!res.ok || !res.body) { const t = await res.text().catch(() => ''); throw new Error(`Ollama 返回 ${res.status}：${t.slice(0, 300)}`); }
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = ''; let i = 0; let outTok = 0;
   while (true) {

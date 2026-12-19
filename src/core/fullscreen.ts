@@ -7,16 +7,30 @@ import { stop } from './engine';
 /** 进入 / 退出全屏，并同步 store.fsOn */
 export async function applyFullscreen(on: boolean): Promise<void> {
   if (isTauri()) {
-    const ok = await nativeSetFullscreen(on);
-    if (ok) useApp.getState().setFsOn(on);
+    let ok = await nativeSetFullscreen(on);
+    // 极端情况下原生窗口调用失败（例如 WebView 注入未就绪），再尝试浏览器全屏 API 兜底
+    if (!ok && on) {
+      try { await document.documentElement.requestFullscreen(); ok = true; } catch { /* ignore */ }
+    }
+    if (ok) {
+      useApp.getState().setFsOn(on);
+      // 退出全屏时同步关闭「进入全屏」偏好，避免设置开关还亮着但窗口已退出全屏
+      if (!on) useApp.getState().setSettings({ fullscreenLaunch: false });
+    }
     return;
   }
   // 先乐观置位：headless / 无用户手势时 requestFullscreen 可能一直 pending，不能卡住 UI
   useApp.getState().setFsOn(on);
+  if (!on) useApp.getState().setSettings({ fullscreenLaunch: false });
   try {
     if (on && !document.fullscreenElement) await document.documentElement.requestFullscreen();
     else if (!on && document.fullscreenElement) await document.exitFullscreen();
   } catch { /* 浏览器拒绝时仍保持全屏态 UI（关闭条 / 状态），避免开关看起来失效 */ }
+}
+
+/** 切换全屏（F11 / 顶栏菜单 / 设置开关共用） */
+export function toggleFullscreen(): void {
+  void applyFullscreen(!useApp.getState().fsOn);
 }
 
 /** 以窗口真实状态校准 fsOn（启动 / 重新聚焦时调用，兼容用户用 F11、ESC 等系统键改变全屏） */

@@ -26,6 +26,16 @@ export function DotField() {
     const pointer = { x: -9999, y: -9999, inside: false };
     let raf = 0;
     let last = performance.now();
+    let dirty = true;
+    const dark = () => document.documentElement.dataset.theme === 'dark';
+    let lastDark = dark();
+    let lastPx = -9999, lastPy = -9999, lastInside = false;
+    const energy = () => {
+      for (const d of dots) {
+        if (Math.abs(d.dx) + Math.abs(d.dy) + Math.abs(d.vx) + Math.abs(d.vy) > 0.03) return true;
+      }
+      return false;
+    };
 
     const build = () => {
       W = host.clientWidth; H = host.clientHeight;
@@ -36,6 +46,7 @@ export function DotField() {
       canvas.style.height = `${H}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       dots = [];
+      dirty = true;
       const cols = Math.ceil(W / SPACING) + 1;
       const rows = Math.ceil(H / SPACING) + 1;
       for (let r = 0; r < rows; r++) {
@@ -51,7 +62,6 @@ export function DotField() {
       }
     };
 
-    const dark = () => document.documentElement.dataset.theme === 'dark';
     const ink = (alpha: number, isDark = dark()) => (isDark ? `rgba(126,198,255,${alpha})` : `rgba(84,160,240,${alpha})`);
 
     const draw = (now: number) => {
@@ -126,7 +136,16 @@ export function DotField() {
 
     const loop = () => {
       const now = performance.now();
-      draw(now);
+      const isDarkNow = dark();
+      const ripplesNow = ripples.some((r) => now - r.t < 760);
+      const pointerMoved = pointer.x !== lastPx || pointer.y !== lastPy || pointer.inside !== lastInside;
+      // 画面静止（鼠标没动、无波纹、点阵已回位、主题没变）时跳过整帧绘制，避免后台空转占 GPU/CPU
+      if (dirty || pointerMoved || ripplesNow || isDarkNow !== lastDark || energy()) {
+        draw(now);
+        dirty = false;
+        lastDark = isDarkNow;
+        lastPx = pointer.x; lastPy = pointer.y; lastInside = pointer.inside;
+      }
       raf = requestAnimationFrame(loop);
     };
 

@@ -1,0 +1,8 @@
+{
+  "name": "FangCode 手机端",
+  "short_name": "FangCode",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f5f7",
+  "theme_color": "#4a98f0"
+}

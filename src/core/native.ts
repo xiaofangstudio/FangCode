@@ -61,6 +61,29 @@ export async function nativeAppInfo(): Promise<Record<string, unknown> | null> {
   try { return await nativeInvoke<Record<string, unknown>>('app_info'); } catch { return null; }
 }
 
+/** 真实内存：主进程 + 子进程（WebView2 等）工作集，单位字节 */
+export interface AppMemorySnapshot {
+  totalBytes: number;
+  selfBytes: number;
+  webviewBytes: number;
+  processCount: number;
+  systemTotalBytes: number;
+  systemAvailableBytes: number;
+}
+export async function nativeAppMemory(): Promise<AppMemorySnapshot | null> {
+  if (!isTauri()) return null;
+  try {
+    const r = await nativeInvoke<AppMemorySnapshot>('app_memory');
+    return r && typeof r.totalBytes === 'number' ? r : null;
+  } catch { return null; }
+}
+
+/** 保存用户数据文件到指定目录（kind: agent=记忆/缓存, prompt=提示词）；留空目录使用应用数据目录默认子目录 */
+export async function nativeSaveAppFile(kind: 'agent' | 'prompt', dir: string, name: string, data: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  try { return await nativeInvoke<string>('save_app_file', { kind, dir, name, data }); } catch { return null; }
+}
+
 /** 设置主窗口全屏（F11 状态） */
 export async function nativeSetFullscreen(on: boolean): Promise<boolean> {
   if (!isTauri()) return false;
@@ -84,4 +107,14 @@ export async function nativeQuitApp(): Promise<void> {
 export async function nativeHeatmap(): Promise<{ usage: { date: string; model: string; tokens: number; cost: number; calls: number }[]; edits: { summary: string; count: number; lastTs: number }[] } | null> {
   if (!isTauri()) return null;
   try { return await nativeInvoke('heatmap_query'); } catch { return null; }
+}
+
+export interface TerminalResult { code: number; stdout: string; stderr: string; cwd: string }
+export async function nativeTerminalExec(cmd: string, cwd?: string): Promise<TerminalResult> {
+  if (!isTauri()) throw new Error('终端仅桌面版可用');
+  return await nativeInvoke<TerminalResult>('terminal_exec', { cmd, cwd: cwd || null });
+}
+export async function nativeTerminalCd(cwd: string | undefined, target: string): Promise<string> {
+  if (!isTauri()) throw new Error('终端仅桌面版可用');
+  return await nativeInvoke<string>('terminal_cd', { cwd: cwd || null, target });
 }
