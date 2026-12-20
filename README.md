@@ -41,6 +41,13 @@ cd src-tauri && cargo build --release   # 编译桌面端
 - **启动动画**：首次启动的欢迎动画与提示音，可在设置里关闭
 - **活跃热力图**：按天统计对话与工具调用
 - **移动端**：Capacitor Android 壳放在 `mobile/`，与桌面共用同一套前端，可另行打出 APK
+- **手机端中继**：`server/` 是一个 Cloudflare Worker + Durable Object 中继，只双向转发 JSON，不存对话、文件或密钥；手机与电脑配对后，对话、MCP、插件与审批仍在电脑端执行
+
+## 手机端
+
+1. `npm run build:mobile`，产物输出到 `server/public/`
+2. 进 `server/`，`npx wrangler login` 后 `npx wrangler deploy`
+3. 记下输出的 `https://fangcode-relay.<子域>.workers.dev`，填进手机端即可配对
 
 ## 快捷键
 
@@ -63,6 +70,7 @@ src/
   styles/      令牌、扁平主题、动画
 src-tauri/     Tauri 壳、本地文件夹 / 终端 / 引擎文件命令、SQLite 存储
 mobile/        Capacitor Android 工程
+server/        手机端中继（Cloudflare Worker + Durable Object）与部署产物
 ```
 
 桌面版发布后，用户/AI 新增的引擎会写到 exe 同级的 `engines/<id>.eng`。
