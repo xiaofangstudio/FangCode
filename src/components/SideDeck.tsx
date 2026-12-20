@@ -475,6 +475,8 @@ function CanvasPane() {
 }
 
 /* ---------------- 外壳 ---------------- */
+const MAIN_MIN_WIDTH = 420; // 右侧查看器无论多宽，都不能把中间对话区挤到无法输入
+
 export function SideDeck() {
   const open = useWorkspace((s) => s.deckOpen);
   const width = useWorkspace((s) => s.deckWidth);
@@ -483,25 +485,52 @@ export function SideDeck() {
   const count = useWorkspace((s) => s.canvasItems.length);
   const maximized = useWorkspace((s) => s.deckMaximized);
   const peek = useWorkspace((s) => s.deckPeek);
+  const layout = useApp((s) => s.layout);
   const maxed = maximized && !peek;
   const setMode = useWorkspace((s) => s.setDeckMode);
   const closeDeck = useWorkspace((s) => s.closeDeck);
   const drag = useRef<{ sx: number; sw: number; snapped: boolean } | null>(null);
-  const snapThreshold = () => {
+  const deckMetrics = () => {
     const body = document.querySelector('.body') as HTMLElement | null;
     const lay = useApp.getState().layout;
     const left = !lay.leftOnRight && lay.leftVisible ? lay.leftWidth : 0;
     const right = (lay.leftOnRight && lay.leftVisible ? lay.leftWidth : 0) + (lay.rightVisible ? lay.rightWidth : 0);
-    const avail = Math.max(360, (body?.clientWidth ?? window.innerWidth) - left - right);
-    return Math.max(320, Math.round(avail * 0.72));
+    const avail = Math.max(0, (body?.clientWidth ?? window.innerWidth) - left - right);
+    return { avail, maxW: Math.max(320, avail - MAIN_MIN_WIDTH) };
   };
+  const snapThreshold = () => {
+    const { avail, maxW } = deckMetrics();
+    return Math.max(320, Math.min(Math.round(avail * 0.72), maxW));
+  };
+
+  // 窗口变窄 / 开关侧栏时同步收窄查看器，避免对话区被挤成一条竖线；放大窗口后可再手动拉宽
+  useEffect(() => {
+    if (!open) return;
+    const clampDeck = () => {
+      const body = document.querySelector('.body') as HTMLElement | null;
+      if (!body) return;
+      const left = !layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0;
+      const right = (layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0) + (layout.rightVisible ? layout.rightWidth : 0);
+      const avail = Math.max(0, body.clientWidth - left - right);
+      const maxW = Math.max(320, avail - MAIN_MIN_WIDTH);
+      const ws = useWorkspace.getState();
+      if (ws.deckWidth > maxW) ws.setDeckWidth(maxW);
+    };
+    clampDeck();
+    window.addEventListener('resize', clampDeck);
+    const body = document.querySelector('.body');
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(clampDeck) : null;
+    if (body && ro) ro.observe(body);
+    return () => { window.removeEventListener('resize', clampDeck); ro?.disconnect(); };
+  }, [open, layout.leftOnRight, layout.leftVisible, layout.leftWidth, layout.rightVisible, layout.rightWidth]);
 
   const onDown = (e: React.PointerEvent) => {
     e.preventDefault();
     const ws = useWorkspace.getState();
     const th = snapThreshold();
     const isMax = ws.deckMaximized && !ws.deckPeek;
-    drag.current = { sx: e.clientX, sw: isMax ? th : ws.deckWidth, snapped: isMax };
+    const shown = Math.min(ws.deckWidth, deckMetrics().maxW);
+    drag.current = { sx: e.clientX, sw: isMax ? th : shown, snapped: isMax };
     document.body.classList.add('fc-resizing');
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
   };
@@ -515,7 +544,7 @@ export function SideDeck() {
     if (isMax) {
       // 最大化时往右拖 resizer：缩到阈值以下就脱离最大化，侧边栏回到普通可调宽度
       if (w < th * 0.94) {
-        const next = Math.max(320, Math.round(w));
+        const next = Math.max(320, Math.min(deckMetrics().maxW, Math.round(w)));
         ws.setDeckMaximized(false);
         ws.setDeckWidth(next);
         drag.current = { sx: e.clientX, sw: next, snapped: false };
@@ -529,7 +558,7 @@ export function SideDeck() {
       drag.current = { sx: e.clientX, sw: th, snapped: true };
       return;
     }
-    ws.setDeckWidth(Math.max(320, w));
+    ws.setDeckWidth(Math.max(320, Math.min(deckMetrics().maxW, w)));
   };
   const onUp = () => { drag.current = null; document.body.classList.remove('fc-resizing'); };
 

@@ -17,7 +17,7 @@ export type StreamEvent =
   | { type: 'reasoning'; delta: string }
   | { type: 'text'; delta: string }
   | { type: 'tool_call'; id: string; name: string; args: string }
-  | { type: 'usage'; tokensIn: number; tokensOut: number }
+  | { type: 'usage'; tokensIn: number; tokensOut: number; cachedIn?: number }
   | { type: 'done' };
 
 export interface ChatReq {
@@ -71,6 +71,27 @@ function pickErrorMessage(text: string): string {
 function hostOf(base: string): string {
   try { return new URL(base).hostname.toLowerCase(); } catch { return ''; }
 }
+/** 稳定请求指纹：同一系统提示词 + 工具集尽量路由到同一前缀缓存分片（仅发给明确支持的端点） */
+function promptCacheKey(messages: ChatMsg[], tools: ToolSchema[]): string {
+  const src = `${messages.find((m) => m.role === 'system')?.content ?? ''}\u0000${tools.map((t) => t.function.name).join(',')}`;
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b1;
+  for (let i = 0; i < src.length; i++) {
+    const c = src.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `fc_${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+function readCachedTokens(usage: any): number {
+  if (!usage || typeof usage !== 'object') return 0;
+  return Number(
+    usage.prompt_tokens_details?.cached_tokens
+    ?? usage.prompt_cache_hit_tokens
+    ?? usage.cached_tokens
+    ?? usage.cache_read_input_tokens
+    ?? 0
+  ) || 0;
+}
 function effortForTier(tier?: string): 'low' | 'medium' | 'high' | undefined {
   if (!tier) return undefined;
   if (tier === 'minimal') return 'low';
@@ -87,6 +108,8 @@ async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     stream_options: { include_usage: true },
   };
   if (req.tools.length) body.tools = safeTools(req.tools);
+  // OpenAI 官方：用稳定 prompt_cache_key 提升自动前缀缓存的命中率；系统提示词与工具顺序保持稳定不动
+  if (/(^|\.)api\.openai\.com$/.test(host)) body.prompt_cache_key = promptCacheKey(req.messages, req.tools);
   // 高速模式：仅发送各供应商真实支持的路由参数（OpenAI 官方 priority 服务层；OpenRouter 优选高吞吐线路），不再虚标 2× 用量
   if (req.fast) {
     if (/(^|\.)api\.openai\.com$/.test(host)) body.service_tier = 'priority';
@@ -120,7 +143,7 @@ async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   const dec = new TextDecoder();
   let buf = '';
   const calls = new Map<number, { id: string; name: string; args: string }>();
-  let usageIn = 0, usageOut = 0;
+  let usageIn = 0, usageOut = 0, usageCached = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -134,7 +157,11 @@ async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
       if (payload === '[DONE]') continue;
       let j: any;
       try { j = JSON.parse(payload); } catch { continue; }
-      if (j.usage) { usageIn = j.usage.prompt_tokens ?? usageIn; usageOut = j.usage.completion_tokens ?? usageOut; }
+      if (j.usage) {
+        usageIn = j.usage.prompt_tokens ?? usageIn;
+        usageOut = j.usage.completion_tokens ?? usageOut;
+        usageCached = Math.max(usageCached, readCachedTokens(j.usage));
+      }
       const d = j.choices?.[0]?.delta;
       if (!d) continue;
       if (typeof d.reasoning_content === 'string' && d.reasoning_content) yield { type: 'reasoning', delta: d.reasoning_content };
@@ -153,7 +180,7 @@ async function* openaiStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     }
   }
   for (const c of calls.values()) yield { type: 'tool_call', ...c };
-  if (usageIn || usageOut) yield { type: 'usage', tokensIn: usageIn, tokensOut: usageOut };
+  if (usageIn || usageOut) yield { type: 'usage', tokensIn: usageIn, tokensOut: usageOut, cachedIn: Math.min(usageCached, usageIn) };
   yield { type: 'done' };
 }
 
@@ -178,10 +205,19 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   const body: Record<string, unknown> = {
     model: req.model, max_tokens: 64000, system: sys || undefined, messages: msgs, stream: true, temperature: req.temperature,
   };
-  if (req.tools.length) body.tools = req.tools.map((t) => ({ name: apiToolName(t.function.name), description: t.function.description, input_schema: t.function.parameters }));
-  // Anthropic 官方端点给系统提示词打缓存标记：每轮仍需作为首条 system 发送（无状态 API），但重复前缀按缓存计费
-  if (sys && /(^|\.)api\.anthropic\.com$/.test(hostOf(url))) {
-    body.system = [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }];
+  if (req.tools.length) {
+    const tools = req.tools.map((t) => ({ name: apiToolName(t.function.name), description: t.function.description, input_schema: t.function.parameters }));
+    if (/(^|\.)api\.anthropic\.com$/.test(hostOf(url))) (tools[tools.length - 1] as any).cache_control = { type: 'ephemeral' };
+    body.tools = tools;
+  }
+  // Anthropic 官方端点：系统提示词 + 工具 + 对话前缀都打缓存断点，多步工具循环复用历史前缀（无状态 API 仍完整发送，不会省内容）
+  if (/(^|\.)api\.anthropic\.com$/.test(hostOf(url))) {
+    if (sys) body.system = [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }];
+    if (msgs.length) {
+      const last = msgs[msgs.length - 1];
+      if (typeof last.content === 'string') last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }];
+      else if (Array.isArray(last.content) && last.content.length) last.content[last.content.length - 1] = { ...last.content[last.content.length - 1], cache_control: { type: 'ephemeral' } };
+    }
   }
   // 注：Anthropic 扩展思考在工具多轮中需要回传 thinking 签名块，当前消息结构未持久化签名，故不注入 thinking 参数；档位由系统提示词约束实际策略。
   const res = await fetch(url, {
@@ -192,7 +228,7 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
   if (!res.ok || !res.body) { const t = await res.text().catch(() => ''); throw new Error(`Anthropic 返回 ${res.status}：${t.slice(0, 300)}`); }
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
   const blocks = new Map<number, { id: string; name: string; json: string }>();
-  let inTok = 0, outTok = 0;
+  let inTok = 0, outTok = 0, cacheRead = 0, cacheWrite = 0;
   while (true) {
     const { done, value } = await reader.read(); if (done) break;
     buf += dec.decode(value, { stream: true });
@@ -200,7 +236,13 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     for (const raw of lines) {
       const line = raw.trim(); if (!line.startsWith('data:')) continue;
       let j: any; try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
-      if (j.type === 'message_start') inTok = j.message?.usage?.input_tokens ?? 0;
+      if (j.type === 'message_start') {
+        const u = j.message?.usage ?? {};
+        // Anthropic 的 input_tokens 不含缓存读写；总输入按三者之和统计，费用估算再按缓存折扣计
+        cacheRead = Number(u.cache_read_input_tokens ?? 0) || 0;
+        cacheWrite = Number(u.cache_creation_input_tokens ?? 0) || 0;
+        inTok = (Number(u.input_tokens ?? 0) || 0) + cacheRead + cacheWrite;
+      }
       if (j.type === 'content_block_start' && j.content_block?.type === 'tool_use') blocks.set(j.index, { id: j.content_block.id, name: j.content_block.name, json: '' });
       if (j.type === 'content_block_delta') {
         const d = j.delta;
@@ -212,7 +254,7 @@ async function* anthropicStream(req: ChatReq): AsyncGenerator<StreamEvent> {
     }
   }
   for (const b of blocks.values()) yield { type: 'tool_call', id: b.id, name: b.name, args: b.json || '{}' };
-  if (inTok || outTok) yield { type: 'usage', tokensIn: inTok, tokensOut: outTok };
+  if (inTok || outTok) yield { type: 'usage', tokensIn: inTok, tokensOut: outTok, cachedIn: Math.min(cacheRead, inTok) };
   yield { type: 'done' };
 }
 

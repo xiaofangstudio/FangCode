@@ -163,9 +163,12 @@ export const PRICE_HINTS: Record<string, { in: number; out: number }> = {
   'glm-5.4': { in: 0.006, out: 0.022 },
 };
 
-export function estimateCost(model: string, tokensIn: number, tokensOut: number): number {
+export function estimateCost(model: string, tokensIn: number, tokensOut: number, cachedIn = 0): number {
   const p = PRICE_HINTS[model] ?? { in: 0.004, out: 0.012 };
-  return (tokensIn / 1000) * p.in + (tokensOut / 1000) * p.out;
+  // 缓存命中 input 只按折扣价估算（DeepSeek/Anthropic 约 1 折，OpenAI 约 2.5–5 折）；未命中部分照常计费
+  const hit = Math.max(0, Math.min(tokensIn, cachedIn));
+  const fresh = Math.max(0, tokensIn - hit);
+  return ((fresh + hit * 0.2) / 1000) * p.in + (tokensOut / 1000) * p.out;
 }
 
 export function contextOfModel(model: string): number {

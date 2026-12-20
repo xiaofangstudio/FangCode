@@ -15,7 +15,7 @@ export const DEFAULT_TOKENS: TokenSet = {
 };
 
 export const DEFAULT_LAYOUT: LayoutState = {
-  leftVisible: true, rightVisible: false, leftWidth: 280, rightWidth: 300,
+  leftVisible: true, rightVisible: false, leftWidth: 336, rightWidth: 320,
   leftOnRight: false, railVisible: true, statusBarVisible: true,
   panelOrder: ['left', 'main', 'right'],
 };
@@ -35,15 +35,16 @@ export const DEFAULT_SETTINGS: Settings = {
   fastMode: false,
   multimodalPolicy: 'auto',
   personaEnabled: true, personaStrength: 'medium', personaVendor: 'custom', personaImport: null,
+  userAddress: '老大', xiaofangPersona: 'lively', xiaofangPersonaPrompt: '',
   cheapMode: false, heatmapGranularity: 'day', voiceLocalOnly: true,
   maxAttachCount: 20, maxAttachGB: 2, textMaxMB: 32, logVerbose: false,
   agentMemoryDir: '', promptDir: '', defaultWorkspace: '',
-  remoteEnabled: false, remoteUrl: '', remoteRoom: '',
+  remoteEnabled: false, remoteUrl: '', remoteRoom: '', remoteToken: '',
 };
 
 export interface ToastItem { id: string; msg: string; type: 'info' | 'ok' | 'warn' | 'error'; out?: boolean }
 
-export interface ArtifactItem { id: string; kind: string; title: string; ts: number; content?: string; pinned?: boolean; sessionId?: string; mime?: string }
+export interface ArtifactItem { id: string; kind: string; title: string; ts: number; content?: string; pinned?: boolean; sessionId?: string; mime?: string; width?: number; height?: number }
 export interface ToolPref { enabled: boolean; approval: 'inherit' | 'allow' | 'ask' }
 export interface A2ATaskView { id: string; from: string; to: string; state: 'submitted' | 'working' | 'completed' | 'failed' | 'canceled'; skill?: string; prompt: string; result?: string; error?: string; createdAt: number; updatedAt: number; tokens?: number }
 export interface A2AMessageView { id: string; from: string; to: string; role: 'user' | 'agent'; parts: { type: 'text'; text: string }[]; taskId?: string; ts: number }
@@ -99,7 +100,7 @@ export interface AppState {
   subAgents: SubAgentView[];
   attachments: Attachment[];
   runningSessionId: string | null;
-  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets' | 'mcp' | 'git' | 'xiaofang' | 'a2a' | 'tools' | 'studio' | 'terminal';
+  activePanel: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'settings' | 'glossary' | 'assets' | 'mcp' | 'git' | 'xiaofang' | 'team' | 'a2a' | 'tools' | 'studio' | 'terminal';
   /** 主区当前是否展示「小方」总 Agent 对话（小方是对话，不是侧边栏面板） */
   xiaofangOpen: boolean;
   setXiaofangOpen: (v: boolean) => void;
@@ -273,7 +274,7 @@ export const useApp = create<AppState>((set, get) => ({
   })),
   booted: false,
   splashDone: false,
-  layout: { ...DEFAULT_LAYOUT, ...(saved.layout ?? {}) },
+  layout: { ...DEFAULT_LAYOUT, ...(saved.layout ?? {}), leftWidth: Math.max(320, Number(saved.layout?.leftWidth ?? DEFAULT_LAYOUT.leftWidth)), rightWidth: Math.max(300, Number(saved.layout?.rightWidth ?? DEFAULT_LAYOUT.rightWidth)) },
   tokens: { ...DEFAULT_TOKENS, ...(saved.tokens ?? {}) },
   iconOverrides: saved.iconOverrides ?? {},
   promptOverrides: saved.promptOverrides ?? {},

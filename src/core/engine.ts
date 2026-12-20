@@ -11,6 +11,7 @@ import { estimateCost, detectVendor, SNAPSHOT_MODELS, allCatalogModels, VENDORS 
 import { matchEngines, buildEnginePrompt, type EngineHit } from './engines';
 import { openCodeModelInfo, ensureOpenCodeProvider } from './opencode';
 import { autoArtifactsFromText } from './artifacts';
+import { beginRun, setStage, addTokens, endRun, recordToolDone } from './runtime';
 import { getPluginPromptAppend } from './plugins';
 import type { Message, ProviderConfig, Session, ToolCall } from './types';
 
@@ -67,6 +68,13 @@ export function resolveSkillsForText(userText = '', s: AppState = useApp.getStat
 /** 需要访问权限确认的工具（会改动项目文件、执行命令或改动应用自身） */
 const MUTATING_TOOLS = new Set(['fs_write', 'apply_diff', 'shell_exec', 'propose_selfmod', 'plugin_save', 'engine_create', 'clipboard_write', 'skill_extract']);
 
+/** 给手机/状态栏展示的一行工具进度说明 */
+function toolStageDetail(name: string, args: Record<string, any>): string {
+  const pick = args?.path ?? args?.query ?? args?.url ?? args?.title ?? args?.cmd ?? args?.prompt ?? args?.name ?? args?.kind ?? '';
+  const s = String(pick || '').replace(/\s+/g, ' ').trim();
+  return s ? s.slice(0, 48) : `调用 ${name}`;
+}
+
 function waitAccessConfirm(tool: string, args: Record<string, any>): Promise<boolean> {
   return new Promise((resolve) => {
     const preview = tool === 'fs_write' || tool === 'apply_diff' ? String(args.path ?? '')
@@ -87,19 +95,19 @@ function waitAccessConfirm(tool: string, args: Record<string, any>): Promise<boo
 
 /** 按任务自动选档：改动 <20 行 → 极简；提到架构/设计 → 深度 */
 export function autoTier(text: string): 'minimal' | 'standard' | 'deep' {
-  if (/架构|设计|重构|系统性|方案对比|深入|为什么/.test(text)) return 'deep';
+  if (/架构|设计|重构|系统性|方案对比|深入|为什么|惊艳|完善|重做|彻底|全量|动画|动效|提示词|优化|改进|升级|开发|实现|做一个|帮我做|写一套|全部|重构/.test(text)) return 'deep';
   if (text.length < 24 && /改|换|删|加|查/.test(text)) return 'minimal';
   return 'standard';
 }
 
 /** 档位直接决定思考与执行策略，档位越高探索的方案越多、自检越严格 */
 export const TIER_HINTS: Record<string, string> = {
-  minimal: '轻度：直接处理，目标是可靠且迅速地给结果；不做多方案发散，只在动手前确认关键约束，完成后做一次必要检查。',
-  standard: '中：先理清目标、约束与验收标准，比较 1–2 个可行思路后再执行，完成后验证结果并修正明显问题。',
-  deep: '高：先列出至少 3 个实质不同的方案/解法，从成品上限、可行性、风险与工作量逐项比较，选最优路线；执行中主动补齐边界与细节，完成后从正确性、视觉与体验、性能、可维护性做完整自检并修正不足。',
-  unlimited: '极高：至少从 4 个不同视角/方案探索（含一个最大上限方案与一个稳健方案），选成品上限最高且可落地的路线；主动发现并补全用户没明说但决定档次的细节，完成后进行对抗式自检，发现短板继续迭代。',
-  max: '最高：把成品上限放在首位，不因默认保守而砍效果；先盘点自身能力与可用工具，寻找能达到最高完成度的专业路径，多方案比较后宁可多步实现也不交半成品，完成后按同场景顶尖标准逐项打磨到没有明显短板。',
-  ultra: 'Ultra：以做出让用户惊叹的成品为唯一目标；最大化利用可用工具、环境与时间，做多方案比较、多轮实现—自检—打磨迭代，主动提升真实感、交互深度、细节与完成度，绝不退回最小演示或静态占位；输出前最后再问自己一遍还有哪里能明显提升并补上。',
+  minimal: '轻度：质量下限与最高档完全相同——必须真实完成、验证并交付完整成品。内部至少想 2 个不同解法选更好的；只确认最关键约束，不因「轻」而省略根因定位、关键验证或明显打磨。',
+  standard: '中：质量下限不降。先还原真正目标与 3–5 条隐藏验收标准，至少列出 3 个思路/结构/风格实质不同的方案（含胆大上限与稳健方案），按成品上限与可行性选更优路线；补齐边界、空态、错误态与细节，完成后真实验证并修正明显问题。',
+  deep: '高：至少列出 4 个思路/结构/风格/交互实质不同的方案（含一个胆大上限方案和一个稳健方案），逐项比较成品上限、可行性与风险，吸收两个方案的强项定路线；实现中补齐用户没说但决定档次的细节，完成后从正确性、视觉、动效、性能与可维护性完整自检并修正。',
+  unlimited: '极高：至少从 6 个不同视角/方案探索（含最大上限方案、稳健方案、反向方案、类比迁移方案），对抗式挑出所有会让成品平庸、像 AI 或出戏的问题；选成品上限最高且能落地的路线，完成后像挑剔竞品一样逐项自检并继续迭代。',
+  max: '最高：至少发散出 8 个实质不同方案并融合两个最优强项；把「让用户第一眼惊艳」放在首位，先盘点能力、工具与成熟方案能达到的最高成品上限，再倒推路线；不因保守或省事砍效果，不交模板稿、演示稿或静态占位；完成后逐项对照同场景顶尖成品打磨到没有明显短板。',
+  ultra: 'Ultra：至少 8 个跨维度方案起步，做多轮「实现—挑刺—重构/打磨」迭代，以让用户说出「我的天呐」为唯一验收标准；最大化利用工具、环境与时间，主动创造签名记忆点，打磨真实感、交互手感、动效连贯、文案与边界状态；自己不满意就继续迭代，绝不退回最小演示或能跑就停。',
 };
 
 function selectSceneBlocks(text: string): string[] {
@@ -164,7 +172,11 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
   // AI 人格固定跟随本条回复所用 API / 模型所属厂商，不再全局共用一套人格
   const activeProvider = s.providers.find((p) => p.id === s.activeProviderId);
   const replyVendor = vendorOverride || detectVendor(s.activeModel, activeProvider?.name ?? '', s.activeProviderId);
-  const persona = s.settings.personaEnabled ? buildPersonaPrompt(replyVendor, s.settings.personaStrength) : '';
+  const persona = s.settings.personaEnabled ? buildPersonaPrompt(replyVendor, s.settings.personaStrength, {
+    style: s.settings.xiaofangPersona,
+    customPrompt: s.settings.xiaofangPersonaPrompt,
+    userAddress: s.settings.userAddress,
+  }) : '';
   const overridden = blockIds.map((id) => s.promptOverrides[id] ?? [...BASE_BLOCKS, ...SCENE_BLOCKS].find((b) => b.id === id)?.body ?? '');
   const sceneId = SCENES.find((sc) => sc.blocks[0] === sceneBlocks[0])?.id;
   const assembled = assemblePrompt({
@@ -191,7 +203,7 @@ export function buildSystemPrompt(userText: string, session: Session, vendorOver
   // 插件扩展：启动时加载且启用的 .plu 插件按优先级追加到系统提示词末尾
   const pluginText = getPluginPromptAppend();
   if (pluginText) assembled.text += `\n\n${pluginText}`;
-  assembled.text += `\n\n## 交付前自检\n- 关键事实来自实际读到的文件、工具输出或运行结果，不是凭印象猜测。\n- 改动已真实构建/测试/运行或检查渲染验证；失败已修正，未验证的部分不宣称完成。\n- 只影响目标范围；公共层改动已同步全部同类调用点。\n- 涉及界面时已对照多个页面/弹窗检查：设计系统、材质、组件形态、圆角间距与配色统一，无孤立风格和花哨撞色。\n- 最终回复直接给结论、证据、改动路径与剩余风险，不贴过程流水账。`;
+  assembled.text += `\n\n## 交付前硬检查（逐项过，不输出过程）\n- 我是否真的读到了关键文件/数据/页面，并实际运行了构建、测试、预览或截图？没有验证的部分必须如实说明，不宣称完成。\n- 是否至少做过一轮「用挑剔用户视角找短板 → 修正 → 复验」？明显平庸、像模板、像 AI、半成品的地方是否已修掉？\n- 改动是否只影响目标范围；公共层改动是否同步了全部同类调用点与场景？\n- 界面是否检查了层级、对齐、留白、对比度、长文本、空态/加载/错误态、亮暗主题、桌面与窄屏，且无横向溢出、遮挡、裁切、原生丑控件？\n- 动画是否克制、跟手、只动合成层、可被 reduced-motion 关闭，且不会让元素突然消失或跳动？\n- 文案是否短、准、有信息量，没有 Emoji 图标、空洞口号、假数据或模板腔？\n- 工具是否只调用必要次数、没有重复读取/失败重试/编造结果，关键结论有证据？\n- 最终回复是否只给结论、关键依据、改动路径、验证结果与剩余风险，没有过程流水账？`;
   return { text: assembled.text, sections: assembled.sections, blockIds, sceneName: matchedScene };
 }
 
@@ -350,6 +362,7 @@ async function runLoop(sid: string): Promise<void> {
   const controller = new AbortController();
   abortCtl = controller; abortReason = null;
   useApp.setState({ runningSessionId: sid });
+  beginRun(sid, useApp.getState().activeModel, 'chat');
 
   const skillCtx = createSkillCtx();
   const artCountAtStart = useApp.getState().artifacts.length;
@@ -358,6 +371,7 @@ async function runLoop(sid: string): Promise<void> {
       const s = useApp.getState();
       let session = s.sessions.find((x) => x.id === sid);
       if (!session) break;
+      setStage('preparing', '整理上下文', step === 0 ? '读取会话与压缩旧消息' : '整合工具结果，准备下一步');
       // 自动上下文压缩：达到阈值时由当前模型生成紧凑摘要（失败回退本地摘要），保留近期原文与工具结论
       const compacted = await compactSessionMessagesAI(session, s.settings, { signal: controller.signal });
       if (controller.signal.aborted) break;
@@ -401,7 +415,7 @@ async function runLoop(sid: string): Promise<void> {
       let textAcc = '';
       const patch = (p: Partial<Message>) => useApp.getState().updateMessage(sid, asstId, p);
       const thinkState = asst.thinking!;
-      let tokensIn = 0, tokensOut = 0;
+      let tokensIn = 0, tokensOut = 0, cachedIn = 0;
       // 流式增量按 50ms 合批刷新界面：避免每个 token 都触发 React 全树重渲染与选择器扫描
       let streamPatchTimer: number | null = null;
       let lastStreamFlush = 0;
@@ -419,6 +433,7 @@ async function runLoop(sid: string): Promise<void> {
       };
 
       try {
+        setStage('thinking', '思考中', step === 0 ? '分析需求并规划步骤' : '结合工具结果继续推演');
         const stream = chatStream({
           provider, model: s.activeModel, messages: chatMsgs, tools: [...toolSchemas(undefined, userText), ...connectorTools().map((t) => ({ type: 'function' as const, function: { name: t.name, description: t.description.length > 78 ? t.description.slice(0, 76) + '…' : t.description, parameters: { type: 'object', properties: t.params.properties, required: t.params.required ?? [] } } }))],
           temperature: s.settings.temperature, topP: s.settings.topP, signal: controller.signal, fast, thinkingTier: tier,
@@ -428,14 +443,17 @@ async function runLoop(sid: string): Promise<void> {
             if (thinkState.active) {
               thinkState.text += ev.delta;
               thinkState.tokens = Math.max(thinkState.tokens, tokensOf(thinkState.text));
+              addTokens(tokensOf(ev.delta));
               scheduleStreamPatch();
             }
           } else if (ev.type === 'text') {
             if (thinkState.active) {
               thinkState.active = false; thinkState.endedAt = Date.now();
               thinkState.summary = thinkState.text.trim().slice(0, 140) + (thinkState.text.trim().length > 140 ? '…' : '');
+              setStage('replying', '正在输出回复', '组织最终答复');
             }
             textAcc += ev.delta;
+            addTokens(tokensOf(ev.delta));
             scheduleStreamPatch();
           } else if (ev.type === 'tool_call') {
             if (thinkState.active) {
@@ -443,11 +461,13 @@ async function runLoop(sid: string): Promise<void> {
               thinkState.summary = thinkState.text.trim().slice(0, 140);
             }
             toolCalls.push({ id: ev.id, name: ev.name, args: ev.args, status: 'pending' });
+            setStage('tool', `准备调用工具 · ${ev.name}`, '等待模型完成本轮输出');
             cancelStreamPatch();
             lastStreamFlush = Date.now();
             patch({ content: textAcc, toolCalls: [...toolCalls], thinking: { ...thinkState } });
           } else if (ev.type === 'usage') {
             tokensIn = ev.tokensIn; tokensOut = ev.tokensOut;
+            cachedIn = Math.max(0, Math.min(tokensIn, ev.cachedIn ?? 0));
           }
         }
       } catch (err: any) {
@@ -480,7 +500,7 @@ async function runLoop(sid: string): Promise<void> {
       if (!tokensIn) tokensIn = chatMsgs.reduce((n, m) => n + tokensOf(m.content ?? ''), 0);
       if (!tokensOut) tokensOut = tokensOf(textAcc) + (thinkState.tokens || 0);
       // 高速模式只在供应商真实支持时加速（OpenAI priority / OpenRouter 高吞吐 / 本地模拟 2×）；不再虚标 token 与费用
-      const cost = estimateCost(s.activeModel, tokensIn, tokensOut);
+      const cost = estimateCost(s.activeModel, tokensIn, tokensOut, cachedIn);
 
       // 执行工具
       if (toolCalls.length && !controller.signal.aborted) {
@@ -494,12 +514,17 @@ async function runLoop(sid: string): Promise<void> {
           let argsObj: Record<string, any> = {};
           let resultStr = '';
           let status: ToolCall['status'] = 'ok';
+          setStage('tool', `执行工具 · ${tc.name}`, '正在准备参数');
           if (!def) {
             resultStr = JSON.stringify({ error: `未知工具：${tc.name}。可用工具：${Object.keys(TOOL_MAP).join('、')}` });
             status = 'error';
           } else {
             try { argsObj = tc.args?.trim() ? JSON.parse(tc.args) : {}; }
             catch { argsObj = {}; resultStr = JSON.stringify({ error: '参数不是合法 JSON。正确格式示例：' + (def.example ?? '{}') }); status = 'error'; }
+            setStage('tool', `执行工具 · ${tc.name}`, toolStageDetail(tc.name, argsObj));
+            const prevText = (tc.name === 'fs_write' || tc.name === 'apply_diff') && typeof argsObj.path === 'string'
+              ? useApp.getState().vaultFiles[argsObj.path]
+              : undefined;
             const defMut = typeof (def as any)?.mutating === 'function' ? !!(def as any).mutating(argsObj) : !!(def as any)?.mutating;
             const userPref = useApp.getState().toolPrefs?.[tc.name];
             const userApproval = userPref?.approval ?? 'inherit';
@@ -515,10 +540,13 @@ async function runLoop(sid: string): Promise<void> {
                   status = 'blocked';
                   resultStr = JSON.stringify({ blocked: true, reason: '当前访问权限为「只读访问」，禁止写入文件、执行命令或释放技能文件。', hint: '请用户在输入坞底栏把访问权限切到「询问后修改」或「完全访问」，或在「工具所有权」里单独放行该工具。' });
                 } else if (userApproval === 'ask' || perm === 'ask') {
+                  setStage('waiting', '等待你的审批', tc.name);
                   const allowed = await waitAccessConfirm(tc.name, argsObj);
                   if (!allowed || controller.signal.aborted) {
                     status = 'blocked';
                     resultStr = JSON.stringify({ blocked: true, reason: '用户拒绝了本次操作。', hint: '不要重试同一操作；说明需要什么权限并等待用户调整访问权限或工具授权。' });
+                  } else {
+                    setStage('tool', `执行工具 · ${tc.name}`, toolStageDetail(tc.name, argsObj));
                   }
                 }
               }
@@ -541,6 +569,7 @@ async function runLoop(sid: string): Promise<void> {
                 }
               }
             }
+            recordToolDone(tc.name, argsObj, status, prevText);
           }
           tc.result = resultStr;
           tc.status = status; tc.endedAt = Date.now();
@@ -558,12 +587,16 @@ async function runLoop(sid: string): Promise<void> {
 
       // 用量审计（热力图数据源）
       if (tokensIn || tokensOut) {
-        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}${fast ? ' · 高速模式' : ''}`, model: s.activeModel, tokensIn, tokensOut, cost });
+        const hitPct = tokensIn > 0 && cachedIn > 0 ? ` · 缓存命中 ${Math.round((cachedIn / tokensIn) * 100)}%` : '';
+        useApp.getState().pushAudit({ kind: 'session', actor: 'FangCode', summary: `一轮对话 · ${s.activeModel}${fast ? ' · 高速模式' : ''}${hitPct}`, model: s.activeModel, tokensIn, tokensOut, cost });
       }
 
       // 提问卡片挂起：停止循环，等用户回答后回灌
       const pendAsk = useApp.getState().pendingAskId;
-      if (pendAsk && toolCalls.some((c) => c.name === 'ask_user' && c.status === 'ok')) break;
+      if (pendAsk && toolCalls.some((c) => c.name === 'ask_user' && c.status === 'ok')) {
+        setStage('waiting', '等待你回答问题', '需要你补充信息才能继续');
+        break;
+      }
 
       if (controller.signal.aborted) {
         // 用户叫停 / 闸截断：保留已产出内容，结束
@@ -579,6 +612,7 @@ async function runLoop(sid: string): Promise<void> {
       await sleep(60);
     }
   } finally {
+    endRun();
     abortCtl = null;
     useApp.setState({ runningSessionId: null });
     // 队列继续

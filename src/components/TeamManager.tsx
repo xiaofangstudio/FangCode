@@ -1,14 +1,24 @@
 // FangCode · 小方 Agent Team 管理：多团队 / 自定义下属 / 头像选择 / 专长与模型
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../core/store';
 import { allCatalogModels } from '../core/catalog';
-import { AVATAR_COLORS, AVATAR_EMOJIS, TEAM_COLORS, TEAM_EMOJIS, useTeam, type MemberAvatar, type TeamMember } from '../core/team';
+import { AVATAR_COLORS, AVATAR_ICONS, TEAM_COLORS, TEAM_ICONS, useTeam, type AgentTeam, type MemberAvatar, type TeamMember } from '../core/team';
 import { Icon } from './Icon';
+
+export function TeamIconView({ team, size = 28 }: { team: Pick<AgentTeam, 'icon' | 'color'>; size?: number }) {
+  return (
+    <span className="xft-team-icon" style={{ width: size, height: size, background: team.color }}>
+      <Icon name={team.icon} size={Math.round(size * 0.56)} sw={1.7} />
+    </span>
+  );
+}
 
 export function MemberAvatarView({ avatar, size = 30 }: { avatar: MemberAvatar; size?: number }) {
   return (
-    <span className="xft-avatar" style={{ width: size, height: size, background: avatar.color, fontSize: Math.round(size * 0.5) }}>
-      {avatar.kind === 'image' ? <img src={avatar.value} alt="" draggable={false} /> : <span aria-hidden>{avatar.value}</span>}
+    <span className="xft-avatar" style={{ width: size, height: size, background: avatar.color }}>
+      {avatar.kind === 'image'
+        ? <img src={avatar.value} alt="" draggable={false} />
+        : <Icon name={avatar.value} size={Math.round(size * 0.58)} sw={1.7} />}
     </span>
   );
 }
@@ -24,7 +34,7 @@ interface Draft {
 }
 
 const emptyDraft = (): Draft => ({
-  name: '', role: '', avatar: { kind: 'emoji', value: '🤖', color: '#00A8CC' }, skills: '', prompt: '', model: '',
+  name: '', role: '', avatar: { kind: 'icon', value: 'agents', color: '#00A8CC' }, skills: '', prompt: '', model: '',
 });
 
 async function shrinkImage(file: File): Promise<string> {
@@ -49,23 +59,36 @@ async function shrinkImage(file: File): Promise<string> {
   return cv.toDataURL('image/png');
 }
 
-export function TeamManager({ onClose }: { onClose: () => void }) {
+export function TeamManager({ onClose, page = false }: { onClose: () => void; page?: boolean }) {
   const teams = useTeam((s) => s.teams);
   const activeTeamId = useTeam((s) => s.activeTeamId);
   const [selectedId, setSelectedId] = useState(activeTeamId);
   const team = teams.find((t) => t.id === selectedId) ?? teams[0];
   const [draft, setDraft] = useState<Draft | null>(null);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
-  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [iconOpen, setIconOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const models = useMemo(() => allCatalogModels().slice(0, 120), []);
   const activeModel = useApp((s) => s.activeModel);
   const st = useTeam;
 
-  const startNew = () => setDraft(emptyDraft());
-  const startEdit = (m: TeamMember) => setDraft({
-    id: m.id, name: m.name, role: m.role, avatar: { ...m.avatar }, skills: m.skills.join('、'), prompt: m.prompt, model: m.model || '',
-  });
+  useEffect(() => {
+    if (!iconOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as Element | null;
+      if (!el?.closest?.('.xft-icon-wrap')) setIconOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [iconOpen]);
+
+  const startNew = () => { setIconOpen(false); setDraft(emptyDraft()); };
+  const startEdit = (m: TeamMember) => {
+    setIconOpen(false);
+    setDraft({
+      id: m.id, name: m.name, role: m.role, avatar: { ...m.avatar }, skills: m.skills.join('、'), prompt: m.prompt, model: m.model || '',
+    });
+  };
   const saveDraft = () => {
     if (!draft || !team) return;
     const name = draft.name.trim();
@@ -89,7 +112,7 @@ export function TeamManager({ onClose }: { onClose: () => void }) {
     } catch (e: any) { useApp.getState().toast(String(e?.message ?? e), 'warn'); }
   };
   const addTeam = () => {
-    const id = st.getState().addTeam({ name: '新团队', emoji: '👥', color: '#' + '5B7CFA' });
+    const id = st.getState().addTeam({ name: '新团队', icon: 'agents', color: '#5B7CFA' });
     setSelectedId(id);
     setDraft(null);
   };
@@ -103,18 +126,27 @@ export function TeamManager({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="xft-overlay" data-ui="team-manager" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="xft-modal">
-        <div className="xft-head">
-          <div className="xft-title"><Icon name="agents" size={15} /><b>Agent Team</b><span className="faint">小方的团队与下属</span></div>
-          <button className="btn small ghost" onClick={onClose} aria-label="关闭" data-ui="team-close"><Icon name="x" size={13} /></button>
-        </div>
+    <main className={page ? 'main tm-manage-page' : 'xft-overlay'} data-ui="team-manager" data-mode={page ? 'page' : 'modal'} onMouseDown={page ? undefined : (e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={page ? 'xft-modal tm-manage-modal' : 'xft-modal'}>
+        {page ? (
+          <div className="xft-head tm-manage-head">
+            <button className="btn small tm-back-btn" onClick={onClose} data-ui="team-back"><Icon name="chevron-right" size={13} /><span>返回工作台</span></button>
+            <div className="xft-title"><Icon name="agents" size={15} /><b>管理团队</b><span className="faint">小方的团队与下属 · 修改即时保存</span></div>
+            <span className="grow" />
+            <span className="tm-manage-chip">{teams.length} 个团队 · {teams.reduce((n, t) => n + t.members.length, 0)} 位成员</span>
+          </div>
+        ) : (
+          <div className="xft-head">
+            <div className="xft-title"><Icon name="agents" size={15} /><b>Agent Team</b><span className="faint">小方的团队与下属</span></div>
+            <button className="btn small ghost" onClick={onClose} aria-label="关闭" data-ui="team-close"><Icon name="x" size={13} /></button>
+          </div>
+        )}
         <div className="xft-body">
           <aside className="xft-side">
             <div className="xft-side-label">团队</div>
             {teams.map((t) => (
-              <button key={t.id} className={`xft-team-item ${t.id === team?.id ? 'on' : ''}`} onClick={() => { setSelectedId(t.id); st.getState().setActiveTeam(t.id); setDraft(null); }} data-ui="team-item">
-                <span className="xft-team-emoji" style={{ background: t.color }}>{t.emoji}</span>
+              <button key={t.id} className={`xft-team-item ${t.id === team?.id ? 'on' : ''}`} onClick={() => { setSelectedId(t.id); st.getState().setActiveTeam(t.id); setDraft(null); setIconOpen(false); }} data-ui="team-item">
+                <TeamIconView team={t} size={26} />
                 <span className="xft-team-meta"><b className="ellipsis">{t.name}</b><em>{t.members.length} 位下属{t.id === activeTeamId ? ' · 使用中' : ''}</em></span>
               </button>
             ))}
@@ -126,12 +158,12 @@ export function TeamManager({ onClose }: { onClose: () => void }) {
             {team && (
               <>
                 <div className="xft-team-head">
-                  <div className="xft-emoji-wrap">
-                    <button className="xft-emoji-btn" onClick={() => setEmojiOpen((v) => !v)} data-tip="选择团队图标" data-ui="team-emoji">{team.emoji}</button>
-                    {emojiOpen && (
-                      <div className="xft-emoji-pop" data-ui="team-emoji-pop">
-                        {TEAM_EMOJIS.map((em) => (
-                          <button key={em} className={`xft-em ${team.emoji === em ? 'on' : ''}`} onClick={() => { st.getState().updateTeam(team.id, { emoji: em }); setEmojiOpen(false); }}>{em}</button>
+                  <div className="xft-icon-wrap">
+                    <button className="xft-icon-btn" style={{ background: `color-mix(in srgb, ${team.color} 14%, var(--flat-1))`, color: team.color, borderColor: `color-mix(in srgb, ${team.color} 34%, var(--flat-line))` }} onClick={() => setIconOpen((v) => !v)} data-tip="选择团队图标" data-ui="team-icon" aria-label="选择团队图标"><Icon name={team.icon} size={18} /></button>
+                    {iconOpen && (
+                      <div className="xft-icon-pop" data-ui="team-icon-pop">
+                        {TEAM_ICONS.map((ic) => (
+                          <button key={ic} className={`xft-ic ${team.icon === ic ? 'on' : ''}`} onClick={() => { st.getState().updateTeam(team.id, { icon: ic }); setIconOpen(false); }} aria-label={`图标 ${ic}`} data-ui="team-icon-option"><Icon name={ic} size={16} /></button>
                         ))}
                       </div>
                     )}
@@ -182,9 +214,9 @@ export function TeamManager({ onClose }: { onClose: () => void }) {
                 <MemberAvatarView avatar={draft.avatar} size={52} />
                 <button className="btn small ghost" onClick={() => fileRef.current?.click()} data-ui="team-avatar-upload"><Icon name="upload" size={11} />上传头像</button>
                 <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { void pickImage(e.target.files?.[0]); e.currentTarget.value = ''; }} />
-                <div className="xft-emoji-grid">
-                  {AVATAR_EMOJIS.map((em) => (
-                    <button key={em} className={`xft-em ${draft.avatar.kind === 'emoji' && draft.avatar.value === em ? 'on' : ''}`} onClick={() => setDraft({ ...draft, avatar: { ...draft.avatar, kind: 'emoji', value: em } })}>{em}</button>
+                <div className="xft-icon-grid">
+                  {AVATAR_ICONS.map((ic) => (
+                    <button key={ic} className={`xft-ic ${draft.avatar.kind === 'icon' && draft.avatar.value === ic ? 'on' : ''}`} onClick={() => setDraft({ ...draft, avatar: { ...draft.avatar, kind: 'icon', value: ic } })} aria-label={`图标 ${ic}`} data-ui="team-avatar-option"><Icon name={ic} size={15} /></button>
                   ))}
                 </div>
                 <div className="xft-colors center">
@@ -211,6 +243,6 @@ export function TeamManager({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
-    </div>
+    </main>
   );
 }

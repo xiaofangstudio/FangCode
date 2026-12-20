@@ -544,6 +544,37 @@ fn pick_file() -> Result<Option<String>, String> {
     }
 }
 
+/// 导出对话记录：弹出「另存为」对话框，把 JSON 文本写到用户选择的位置
+#[tauri::command]
+fn save_export_file(name: String, data: String) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let safe: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') || ('\u{4e00}'..='\u{9fff}').contains(c))
+            .collect();
+        let default = if safe.trim().is_empty() { "FangCode-chat-export.json".to_string() } else { safe.trim().to_string() };
+        let escaped = default.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '导出 FangCode 对话记录'; $d.Filter = 'FangCode 对话备份 (*.json)|*.json|所有文件 (*.*)|*.*'; $d.FileName = '{}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }}",
+            escaped
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() { return Ok(None); }
+        fs::write(&path, data).map_err(|e| e.to_string())?;
+        return Ok(Some(path));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (name, data);
+        Err("当前平台暂不支持原生保存对话框".into())
+    }
+}
+
 fn engines_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() { return dir.join("engines"); }
@@ -1142,7 +1173,7 @@ fn main() {
             audit_append, audit_list, usage_record, heatmap_query,
             snapshot_upsert, snapshot_list, snapshot_read, snapshot_delete,
             state_sync, db_stats, list_provider_keys,
-            read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file,
+            read_text_file, read_image_file, stat_path, open_external, reveal_path, pick_file, save_export_file,
             save_engine_file, list_engine_files, delete_engine_file,
             pick_folder, scan_workspace, write_workspace_file, write_workspace_binary, run_shell,
             terminal_exec, terminal_cd,

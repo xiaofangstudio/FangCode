@@ -1,27 +1,32 @@
 {
-    "name":  "fangcode",
-    "private":  true,
-    "version":  "2.0.0",
-    "description":  "FangCode · 小方工作室 AI Agent 运行时",
-    "type":  "module",
-    "scripts":  {
-                    "dev":  "vite",
-                    "build":  "tsc --noEmit \u0026\u0026 vite build",
-                    "build:mobile":  "vite build --config mobile/vite.config.ts",
-                    "preview":  "vite preview --port 4173",
-                    "typecheck":  "tsc --noEmit"
-                },
-    "dependencies":  {
-                         "react":  "^18.3.1",
-                         "react-dom":  "^18.3.1",
-                         "zustand":  "^4.5.5"
-                     },
-    "devDependencies":  {
-                            "@types/react":  "^18.3.12",
-                            "@types/react-dom":  "^18.3.1",
-                            "@vitejs/plugin-react":  "^4.3.4",
-                            "typescript":  "^5.6.3",
-                            "vite":  "^5.4.11",
-                            "@tauri-apps/cli":  "^2.12.6"
-                        }
+    "name": "fangcode",
+    "private": true,
+    "version": "2.0.5",
+    "description": "FangCode · 小方工作室 AI Agent 运行时",
+    "type": "module",
+    "scripts": {
+        "dev": "vite",
+        "build": "tsc --noEmit && vite build",
+        "build:mobile": "vite build --config mobile/vite.config.ts",
+        "preview": "vite preview --port 4173",
+        "typecheck": "tsc --noEmit"
+    },
+    "dependencies": {
+        "qrcode": "^1.5.4",
+        "react": "^18.3.1",
+        "react-dom": "^18.3.1",
+        "zustand": "^4.5.5"
+    },
+    "devDependencies": {
+        "@tauri-apps/cli": "^2.12.6",
+        "@types/qrcode": "^1.5.5",
+        "@types/react": "^18.3.12",
+        "@types/react-dom": "^18.3.1",
+        "@vitejs/plugin-react": "^4.3.4",
+        "typescript": "^5.6.3",
+        "vite": "^5.4.11"
+    }
 }
+
+
+

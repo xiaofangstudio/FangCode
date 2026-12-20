@@ -26,6 +26,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- 扫码配对：https App Link（系统相机/扫码器识别后直接唤起 App；未验证时回退浏览器） -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="fc.fanggame.company" android:pathPrefix="/" />
+            </intent-filter>
+            <!-- 兼容自定义 scheme 深链 fangcode://pair?room=..&token=.. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="fangcode" android:host="pair" />
+            </intent-filter>
+
         </activity>
 
         <provider

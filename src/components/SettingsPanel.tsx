@@ -1,18 +1,21 @@
 // FangCode · 设置面板：保留真正有用的用户选项；内部调试参数与 AI 人格已移除
 import React, { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { useApp } from '../core/store';
 import { applyFullscreen } from '../core/fullscreen';
 import { NumberInput } from './NumberInput';
 import { ThinkingPreview, VARIANT_LABELS } from './Thinking';
-import { pickLocalFolder, pickLocalFile, revealPath } from '../core/localfs';
-import { nativeAppInfo } from '../core/native';
+import { pickLocalFolder, pickLocalFile, readTextLocal, revealPath } from '../core/localfs';
+import { nativeAppInfo, nativeSaveExportFile } from '../core/native';
 import { applyDefaultWorkspace } from '../core/project';
 import { usePlugins, refreshPlugins, installPluginPath, setPluginEnabled, PLUGIN_TEMPLATE } from '../core/plugins';
-import { useRemote, newRemoteRoom, normalizeRemoteBase, remoteMobileLink, restartRemoteBridge } from '../core/remote';
+import { useRemote, newRemoteRoom, newRemoteToken, remoteMobileLink, remotePairQr, relayBase, restartRemoteBridge } from '../core/remote';
+import { exportChatBackupText, importChatBackupText } from '../core/backup';
+import { DEFAULT_USER_ADDRESS, XIAOFANG_PERSONAS } from '../core/persona';
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+function Row({ label, hint, children, wide }: { label: string; hint?: string; children: React.ReactNode; wide?: boolean }) {
   return (
-    <div className="set-row" data-tip={hint}>
+    <div className={`set-row${wide ? ' set-row-wide' : ''}`} data-tip={hint}>
       <span className="set-label"><span>{label}</span>{hint && <small>{hint}</small>}</span>
       <span className="set-ctl">{children}</span>
     </div>
@@ -100,18 +103,69 @@ export function SettingsPanel() {
   const pluginDir = usePlugins((s) => s.dir);
   const pluginReady = usePlugins((s) => s.ready);
   const remote = useRemote();
-  const [remoteUrlDraft, setRemoteUrlDraft] = useState(String(settings.remoteUrl || ''));
-  const [remoteRoomDraft, setRemoteRoomDraft] = useState(String(settings.remoteRoom || ''));
-  useEffect(() => { setRemoteUrlDraft(String(useApp.getState().settings.remoteUrl || '')); setRemoteRoomDraft(String(useApp.getState().settings.remoteRoom || '')); }, [settings.remoteUrl, settings.remoteRoom]);
-  const link = remoteMobileLink(String(settings.remoteUrl || ''), String(settings.remoteRoom || ''));
-  const saveRemote = (enabled?: boolean) => {
-    const url = normalizeRemoteBase(remoteUrlDraft);
-    const room = remoteRoomDraft.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
-    const on = enabled ?? !!(url && room);
-    if (enabled && (!url || !room)) { useApp.getState().toast('请先填写 CF 中继地址和配对码', 'warn'); return; }
-    set({ remoteUrl: url, remoteRoom: room, remoteEnabled: on });
+  const relay = relayBase();
+  const room = String(settings.remoteRoom || '');
+  const token = String(settings.remoteToken || '');
+  const link = remoteMobileLink(room, token);
+  const qrPayload = remotePairQr(room, token);
+  const [qrUrl, setQrUrl] = useState('');
+  useEffect(() => {
+    let alive = true;
+    if (!qrPayload) { setQrUrl(''); return; }
+    void QRCode.toDataURL(qrPayload, { width: 220, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#0e1114ff', light: '#ffffffff' } })
+      .then((u) => { if (alive) setQrUrl(u); })
+      .catch(() => { if (alive) setQrUrl(''); });
+    return () => { alive = false; };
+  }, [qrPayload]);
+  // 旧版本地设置迁移：开启手机端但没有配对凭据时自动补齐
+  useEffect(() => {
+    if (!settings.remoteEnabled) return;
+    if (room && token) return;
+    const r = room || newRemoteRoom();
+    const t = token || newRemoteToken();
+    set({ remoteUrl: relay, remoteRoom: r, remoteToken: t });
     restartRemoteBridge();
-    if (on) useApp.getState().toast('手机端中继已保存并开始连接', 'ok');
+  }, [settings.remoteEnabled, room, token]);
+  const enableRemote = () => {
+    let r = room; let t = token;
+    if (!r || !t) { r = newRemoteRoom(); t = newRemoteToken(); }
+    set({ remoteUrl: relay, remoteRoom: r, remoteToken: t, remoteEnabled: true });
+    restartRemoteBridge();
+    useApp.getState().toast('手机端中继已开启，正在连接…', 'ok');
+  };
+  const disableRemote = () => {
+    set({ remoteEnabled: false });
+    restartRemoteBridge();
+  };
+  const regenPair = () => {
+    const r = newRemoteRoom();
+    const t = newRemoteToken();
+    set({ remoteUrl: relay, remoteRoom: r, remoteToken: t });
+    if (settings.remoteEnabled) restartRemoteBridge();
+    useApp.getState().toast('配对码已重置，旧二维码立即失效', 'ok');
+  };
+  const exportChats = async () => {
+    try {
+      const text = exportChatBackupText();
+      const d = new Date();
+      const p = (n: number) => String(n).padStart(2, '0');
+      const name = `FangCode-chat-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.json`;
+      const path = await nativeSaveExportFile(name, text);
+      if (path) useApp.getState().toast(`对话记录已导出（${(text.length / 1024).toFixed(0)} KB）`, 'ok');
+    } catch (e: any) {
+      useApp.getState().toast(`导出失败：${String(e?.message ?? e).slice(0, 120)}`, 'error');
+    }
+  };
+  const importChats = async () => {
+    try {
+      const path = await pickLocalFile();
+      if (!path) return;
+      const raw = await readTextLocal(path);
+      const r = importChatBackupText(raw);
+      useApp.getState().toast(`已导入 ${r.sessions} 个对话、${r.artifacts} 个产物、${r.xiaofang} 条小方消息、${r.teams} 个团队`, 'ok');
+    } catch (e: any) {
+      useApp.getState().toast(`导入失败：${String(e?.message ?? e).slice(0, 120)}`, 'error');
+    }
   };
   useEffect(() => { void refreshPlugins(); }, []);
   const importPluginFile = async () => {
@@ -199,44 +253,51 @@ export function SettingsPanel() {
       </Row>
 
       <div className="section-label">手机端</div>
-      <Row label="手机端连接" hint="通过 Cloudflare 中继把电脑端状态同步到手机；手机只负责查看与下发操作，对话、小方、MCP、插件等全部保存在电脑端">
-        <Switch on={!!settings.remoteEnabled} onChange={(v) => {
-          if (!v) { saveRemote(false); return; }
-          const url = normalizeRemoteBase(remoteUrlDraft);
-          const room = (remoteRoomDraft || newRemoteRoom()).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
-          setRemoteUrlDraft(url); setRemoteRoomDraft(room);
-          if (!url) { set({ remoteRoom: room }); useApp.getState().toast('先填写 CF 中继地址再开启连接', 'warn'); return; }
-          set({ remoteUrl: url, remoteRoom: room, remoteEnabled: true });
-          restartRemoteBridge();
-          useApp.getState().toast('手机端中继已开启，正在连接…', 'ok');
-        }} />
+      <Row label="手机端连接" hint="不用同一局域网也不用账号：手机扫码后经固定 CF 中继连接这台电脑；手机只查看与下发，对话、小方、MCP、插件全部保存在电脑端本机，重启软件/电脑配对长期有效">
+        <Switch on={!!settings.remoteEnabled} onChange={(v) => { if (v) enableRemote(); else disableRemote(); }} />
       </Row>
-      <Row label="CF 中继地址" hint="Cloudflare Worker 地址，如 https://fangcode-relay.xxx.workers.dev；部署 server/ 目录后获得">
-        <span className="row" style={{ gap: 6, minWidth: 0 }}>
-          <input className="field dir-field" data-ui="remote-url" value={remoteUrlDraft} placeholder="https://xxx.workers.dev" onChange={(e) => setRemoteUrlDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') saveRemote(); }} />
-          <button type="button" className="btn small" data-ui="remote-save" onClick={() => saveRemote()}><span>保存并连接</span></button>
-        </span>
+      <Row label="固定中继" hint="已硬编码固定为以下地址，换网络、国内外互通都走它；只有迁移服务时才通过本地隐藏覆盖项切换，不开放界面编辑">
+        <span className="tag" data-ui="remote-url" title={relay}>{relay}</span>
       </Row>
-      <Row label="配对码" hint="电脑与手机用同一个配对码建立房间；换配对码后重新连接，手机需用新链接">
-        <span className="row" style={{ gap: 6, minWidth: 0 }}>
-          <input className="field" style={{ width: 120 }} data-ui="remote-room" value={remoteRoomDraft} placeholder="如 K7M2Q9" onChange={(e) => setRemoteRoomDraft(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24))} onKeyDown={(e) => { if (e.key === 'Enter') saveRemote(); }} />
-          <button type="button" className="btn small" data-ui="remote-new-room" onClick={() => { const room = newRemoteRoom(); setRemoteRoomDraft(room); set({ remoteRoom: room }); if (settings.remoteEnabled) restartRemoteBridge(); }}><span>随机生成</span></button>
-        </span>
-      </Row>
-      <div className="col" style={{ gap: 6, padding: '4px 0 10px' }} data-ui="remote-box">
-        <div className="row" style={{ gap: 8 }}>
-          <span className={`tag`} data-ui="remote-status">中继：{remote.status === 'connected' ? '已连接' : remote.status === 'connecting' ? '连接中…' : remote.status === 'error' ? '连接失败' : '未开启'}</span>
-          <span className={`tag`} data-ui="remote-mobile-status">手机：{remote.status === 'connected' ? (remote.mobileOnline ? '在线' : '等待连接') : '—'}</span>
-          <span className="faint" style={{ fontSize: 11 }}>对话只保存在电脑端，手机不落地存储</span>
-        </div>
-        {remote.error && <div className="plugin-err">{remote.error}</div>}
-        {link ? (
-          <div className="row" style={{ gap: 6, minWidth: 0 }}>
-            <input className="field dir-field" readOnly value={link} data-ui="remote-link" title={link} />
-            <button type="button" className="btn small primary" data-ui="remote-copy-link" onClick={() => { void navigator.clipboard?.writeText(link).then(() => useApp.getState().toast('手机端链接已复制，发到手机浏览器打开', 'ok')).catch(() => useApp.getState().toast('复制失败', 'warn')); }}><span>复制手机链接</span></button>
+      <Row wide label="扫码配对" hint="用手机 FangCode App 扫二维码，或复制链接到手机浏览器打开；配对一次长期有效。电脑关机时手机发的消息在中继暂存 24 小时，电脑开机后自动补发；只有点「重置配对」后旧二维码才失效">
+        <div className="col" style={{ gap: 8, width: '100%', minWidth: 0 }} data-ui="remote-box">
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <span className={`tag`} data-ui="remote-status">中继：{remote.status === 'connected' ? '已连接' : remote.status === 'connecting' ? '连接中…' : remote.status === 'error' ? '连接失败' : '未开启'}</span>
+            <span className={`tag`} data-ui="remote-mobile-status">手机：{remote.status === 'connected' ? (remote.mobileOnline ? '在线' : '等待连接') : '—'}</span>
+            <span className="faint" style={{ fontSize: 11 }}>对话只保存在电脑端</span>
           </div>
-        ) : <div className="faint" style={{ fontSize: 11 }}>填写中继地址与配对码后生成手机访问链接；手机端无侧边栏，点图片与 HTML 直接全屏打开。</div>}
-      </div>
+          {remote.error && <div className="plugin-err">{remote.error}</div>}
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start', width: '100%', minWidth: 0 }}>
+            <div data-ui="remote-qr-box" style={{ width: '100%', maxWidth: 176, aspectRatio: '1 / 1', border: '1px solid var(--line)', borderRadius: 12, background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flex: '0 1 176px', minWidth: 0 }}>
+              {qrUrl
+                ? <img data-ui="remote-qr" src={qrUrl} style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }} alt="手机扫码配对" />
+                : <span style={{ color: '#5c6470', fontSize: 11, padding: 14, textAlign: 'center', lineHeight: 1.5 }}>开启手机端连接后生成配对二维码</span>}
+            </div>
+            <div className="col" style={{ gap: 6, flex: '1 1 140px', minWidth: 0, width: '100%' }}>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <span className="faint" style={{ fontSize: 11 }}>配对码</span>
+                <span className="tag" data-ui="remote-room">{room || '—'}</span>
+                <button type="button" className="btn small" data-ui="remote-new-room" onClick={regenPair}><span>重置配对</span></button>
+              </div>
+              <div className="faint" style={{ fontSize: 11, lineHeight: 1.5 }}>扫码一次后手机会长期记住；中继只转发消息，不存对话、图片或文件。</div>
+              {link ? (
+                <div className="row" style={{ gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                  <input className="field dir-field" style={{ flex: '1 1 90px', minWidth: 0 }} readOnly value={link} data-ui="remote-link" title={link} />
+                  <button type="button" className="btn small primary" data-ui="remote-copy-link" style={{ flex: '0 0 auto' }} onClick={() => { void navigator.clipboard?.writeText(link).then(() => useApp.getState().toast('手机端链接已复制，发到手机打开即可配对', 'ok')).catch(() => useApp.getState().toast('复制失败', 'warn')); }}><span>复制链接</span></button>
+                </div>
+              ) : <div className="faint" style={{ fontSize: 11 }}>开启连接后生成二维码与备用链接。</div>}
+            </div>
+          </div>
+        </div>
+      </Row>
+
+      <div className="section-label">数据</div>
+      <Row label="一键导出 / 导入" hint="把本机所有对话、产物、小方对话与 Agent Team 团队打包成一个 JSON 文件；换电脑或重装后导入即可恢复（合并导入，不覆盖本机已有对话）">
+        <span className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="btn small primary" data-ui="chat-export" onClick={() => void exportChats()}><span>一键导出对话</span></button>
+          <button type="button" className="btn small" data-ui="chat-import" onClick={() => void importChats()}><span>一键导入对话</span></button>
+        </span>
+      </Row>
 
       <div className="section-label">插件</div>
       <Row label="插件文件夹" hint="独立 plugins 目录，只放 .plu 插件；拖进窗口或点导入后，重启 FangCode 按 priority 优先加载。AI 改软件自身也只写这里，不直接碰源代码">
@@ -351,6 +412,47 @@ export function SettingsPanel() {
         <Row label="人格强度" hint="只改说话方式，不影响工具调用、代码正确性与安全确认">
           <Seg value={settings.personaStrength} options={[['light', '轻'], ['medium', '中'], ['strong', '强']]} onChange={(v) => set({ personaStrength: v })} />
         </Row>
+      )}
+      {settings.personaEnabled && (
+        <details className="set-adv" data-ui="persona-custom">
+          <summary>人格自定义（称呼 / 内置人格 / 提示词）</summary>
+          <Row label="小方怎么称呼你" hint="默认「老大」，可改成你喜欢的称呼；只在对话里自然带出，不挂嘴边">
+            <input
+              className="field"
+              style={{ width: 124 }}
+              value={settings.userAddress ?? DEFAULT_USER_ADDRESS}
+              maxLength={16}
+              placeholder={DEFAULT_USER_ADDRESS}
+              onChange={(e) => set({ userAddress: e.target.value.slice(0, 16) })}
+            />
+          </Row>
+          <Row
+            label="小方人格"
+            hint={(XIAOFANG_PERSONAS.find((p) => p.id === (settings.xiaofangPersona ?? 'lively')) ?? XIAOFANG_PERSONAS[0]).desc}
+          >
+            <select
+              className="field"
+              value={settings.xiaofangPersona ?? 'lively'}
+              onChange={(e) => set({ xiaofangPersona: e.target.value })}
+            >
+              {XIAOFANG_PERSONAS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </Row>
+          {(settings.xiaofangPersona ?? 'lively') === 'custom' && (
+            <Row wide label="自定义人格提示词" hint="写清小方的性格、说话方式、常用表达与称呼；留空会回退到活力小方">
+              <textarea
+                className="field"
+                style={{ width: '100%', minHeight: 96, resize: 'vertical', lineHeight: 1.6 }}
+                value={settings.xiaofangPersonaPrompt ?? ''}
+                placeholder="例如：你是小方，一个活泼但靠谱的孩子，说话简短直白，喜欢用一点 Emoji，称呼用户为老大……"
+                onChange={(e) => set({ xiaofangPersonaPrompt: e.target.value })}
+              />
+              {(settings.xiaofangPersonaPrompt ?? '').trim() && (
+                <button className="btn small" style={{ alignSelf: 'flex-start' }} onClick={() => set({ xiaofangPersonaPrompt: '' })}>清空提示词</button>
+              )}
+            </Row>
+          )}
+        </details>
       )}
 
       <div className="section-label">多模态与省钱</div>

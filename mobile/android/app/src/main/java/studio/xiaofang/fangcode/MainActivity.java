@@ -6,24 +6,34 @@ import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
 import android.content.BroadcastReceiver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.util.Rational;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import android.widget.Toast;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final String CHANNEL_ID = "fc_approval";
@@ -36,9 +46,57 @@ public class MainActivity extends BridgeActivity {
     private boolean pipApproval = false;
     private String pipTitle = "";
     private BroadcastReceiver pipReceiver;
+    private String pendingPairUrl = null;
+
+    private void capturePairIntent(Intent intent) {
+        try {
+            if (intent == null) return;
+            String action = intent.getAction();
+            Uri data = intent.getData();
+            if (!Intent.ACTION_VIEW.equals(action) || data == null) return;
+            String s = data.toString();
+            if (s == null || !s.contains("room=") || !s.contains("token=")) return;
+            if (s.startsWith("fangcode://") || s.startsWith("https://fc.fanggame.company")) {
+                pendingPairUrl = s;
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void dispatchPairUrl(String url) {
+        if (url == null) return;
+        runOnUiThread(() -> {
+            try {
+                WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+                if (wv != null) {
+                    // 先放进 inbox，React 尚未挂载时 __fcPair 还不存在也不会丢；已挂载则立即触发
+                    String js = "(function(u){window.__fcPairInbox=u;try{if(window.__fcPair)window.__fcPair(u);}catch(e){}})(%s)";
+                    wv.evaluateJavascript(String.format(js, JSONObject.quote(url)), null);
+                }
+            } catch (Exception ignored) { }
+        });
+    }
+
+    /** 供 FangPair 插件与 raw JS 桥共同调用：取走暂存的配对链接（只清一次） */
+    public synchronized String consumePairUrl() {
+        String u = pendingPairUrl;
+        pendingPairUrl = null;
+        return u == null ? "" : u;
+    }
+
+    @Override
+    public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        capturePairIntent(intent);
+        // 不在这里清空：等 JS 真正消费后再清，避免 WebView 还没准备好时链接被丢掉
+        if (pendingPairUrl != null) dispatchPairUrl(pendingPairUrl);
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        capturePairIntent(getIntent());
+        // Capacitor 插件必须在 super.onCreate 之前注册，保证 web 侧一启动就能调用
+        registerPlugin(FangPairPlugin.class);
         super.onCreate(savedInstanceState);
         ensureChannel();
         try {
@@ -46,6 +104,12 @@ public class MainActivity extends BridgeActivity {
             if (wv != null) {
                 wv.getSettings().setDomStorageEnabled(true);
                 wv.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                // 关掉系统自动填充高亮和默认焦点框：部分安卓 ROM 会在聚焦输入框时画一圈粗黑框
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setImportantForAutofill(WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+                    wv.setDefaultFocusHighlightEnabled(false);
+                }
+                wv.setFocusableInTouchMode(true);
                 wv.addJavascriptInterface(new NativeBridge(), "FangNative");
             }
         } catch (Exception ignored) { }
@@ -143,6 +207,92 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String consumePairUrl() {
+            return MainActivity.this.consumePairUrl();
+        }
+
+        /** 配对信息落到原生 SharedPreferences：WebView 缓存被清或升级覆盖也不会丢绑定 */
+        @JavascriptInterface
+        public void savePair(String server, String room, String token) {
+            try {
+                getSharedPreferences("fc_pair", Context.MODE_PRIVATE).edit()
+                    .putString("server", server == null ? "" : server)
+                    .putString("room", room == null ? "" : room)
+                    .putString("token", token == null ? "" : token)
+                    .apply();
+            } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public String loadPair() {
+            try {
+                android.content.SharedPreferences sp = getSharedPreferences("fc_pair", Context.MODE_PRIVATE);
+                JSONObject o = new JSONObject();
+                o.put("server", sp.getString("server", ""));
+                o.put("room", sp.getString("room", ""));
+                o.put("token", sp.getString("token", ""));
+                return o.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearPair() {
+            try {
+                getSharedPreferences("fc_pair", Context.MODE_PRIVATE).edit().clear().apply();
+            } catch (Exception ignored) { }
+        }
+
+        /** 保存全屏查看器里的图片 / HTML / 文档到系统下载目录 */
+        @JavascriptInterface
+        public void saveFile(String base64, String mime, String name) {
+            try {
+                byte[] data = Base64.decode(base64 == null ? "" : base64, Base64.DEFAULT);
+                String safe = (name == null || name.trim().isEmpty()) ? ("fangcode-" + System.currentTimeMillis()) : name.replaceAll("[\\\\/:*?\"<>|]+", "_");
+                String m = (mime == null || mime.trim().isEmpty()) ? "application/octet-stream" : mime;
+                boolean saved = false;
+                String where = "下载/FangCode/" + safe;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                        cv.put(MediaStore.Downloads.MIME_TYPE, m);
+                        cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FangCode");
+                        cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                        Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                        if (uri != null) {
+                            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                                if (os != null) { os.write(data); os.flush(); }
+                            }
+                            cv.clear();
+                            cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                            getContentResolver().update(uri, cv, null, null);
+                            saved = true;
+                        }
+                    } catch (Exception ignored) { }
+                }
+                if (!saved) {
+                    File dir = new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "FangCode");
+                    if (!dir.exists()) dir.mkdirs();
+                    File out = new File(dir, safe);
+                    try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(data); fos.flush(); }
+                    where = out.getAbsolutePath();
+                    saved = true;
+                }
+                if (saved) {
+                    final String msg = "已保存到 " + where;
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+                } else {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "保存失败", Toast.LENGTH_SHORT).show());
+                }
+            } catch (Exception e) {
+                final String msg = "保存失败：" + (e.getMessage() == null ? "未知错误" : e.getMessage());
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+            }
+        }
+
+        @JavascriptInterface
         public boolean enterPip() {
             if (Build.VERSION.SDK_INT < 26) return false;
             if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false;
@@ -236,6 +386,20 @@ public class MainActivity extends BridgeActivity {
                 }
             } catch (Exception ignored) { }
         }
+    }
+
+    private void exitByBack() {
+        super.onBackPressed();
+    }
+
+    @Override
+    public void onBackPressed() {
+        WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+        if (wv == null) { super.onBackPressed(); return; }
+        wv.evaluateJavascript("(function(){try{return window.__fcBack ? !!window.__fcBack() : false;}catch(e){return false;}})()", value -> {
+            if ("true".equals(value)) return;
+            runOnUiThread(this::exitByBack);
+        });
     }
 
     @Override

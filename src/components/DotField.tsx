@@ -90,9 +90,10 @@ export function DotField() {
           const dist = Math.hypot(ddx, ddy);
           if (dist < HOVER_R && dist > 0.001) {
             const f = Math.pow(1 - dist / HOVER_R, 2);
-            tx += (ddx / dist) * f * 15;
-            ty += (ddy / dist) * f * 15;
-            glow = Math.max(glow, f * 0.35);
+            // 靠近时轻微吸附并放大发光，不再把点推开——避免光标附近出现「空洞」或点击后点突然消失
+            tx += (ddx / dist) * f * 3.2;
+            ty += (ddy / dist) * f * 3.2;
+            glow = Math.max(glow, f * 0.55);
           }
         }
         for (const r of ripplesNow) {
@@ -100,13 +101,15 @@ export function DotField() {
           const ddx = d.x - r.x, ddy = d.y - r.y;
           const dist = Math.hypot(ddx, ddy);
           if (dist < CLICK_R && dist > 0.001) {
-            const ring = 1 - Math.abs(dist - (12 + age * CLICK_R)) / (60 + 40 * age);
-            const f = Math.max(0, Math.pow(1 - dist / CLICK_R, 1.6)) * (1 - age * 0.85);
-            const wave = Math.max(0, ring) * (1 - age) * 0.9;
-            const strength = Math.max(f, wave);
-            tx += (ddx / dist) * strength * 22;
-            ty += (ddy / dist) * strength * 22;
-            glow = Math.max(glow, strength * 0.9);
+            const ring = 1 - Math.abs(dist - (12 + age * CLICK_R)) / (54 + 36 * age);
+            const f = Math.pow(1 - dist / CLICK_R, 1.35) * (1 - age * 0.62);
+            const wave = Math.max(0, ring) * (1 - age * 0.55);
+            const strength = Math.max(f * 0.62, wave);
+            // 关键：涟漪强度跟随该点原本的纵向透明度——顶部本来就淡的点不会被点击「点亮/放大」再突然消失
+            const baseK = Math.min(1, d.a / 0.4);
+            tx += (ddx / dist) * strength * 1.1 * baseK;
+            ty += (ddy / dist) * strength * 1.1 * baseK;
+            glow = Math.max(glow, strength * baseK);
           }
         }
         // 弹簧回位，避免抖动
@@ -116,19 +119,19 @@ export function DotField() {
         d.dx += d.vx * ease; d.dy += d.vy * ease;
 
         const px = d.x + d.dx, py = d.y + d.dy;
-        const alpha = Math.min(0.95, (isDark ? d.a * 1.18 : d.a) + glow * 0.55);
-        const rad = d.r + glow * 1.35;
+        const alpha = Math.min(0.96, (isDark ? d.a * 1.18 : d.a) + glow * 0.42);
+        const rad = d.r + glow * 1.9;
         ctx.beginPath();
         ctx.fillStyle = ink(alpha, isDark);
         ctx.arc(px, py, rad, 0, Math.PI * 2);
         ctx.fill();
-        if (glow > 0.18) {
-          const g = ctx.createRadialGradient(px, py, 0, px, py, 7 + glow * 12);
+        if (glow > 0.14) {
+          const g = ctx.createRadialGradient(px, py, 0, px, py, 7 + glow * 14);
           g.addColorStop(0, ink(0.30 * glow, isDark));
           g.addColorStop(1, ink(0, isDark));
           ctx.beginPath();
           ctx.fillStyle = g;
-          ctx.arc(px, py, 7 + glow * 12, 0, Math.PI * 2);
+          ctx.arc(px, py, 7 + glow * 14, 0, Math.PI * 2);
           ctx.fill();
         }
       }

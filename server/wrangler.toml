@@ -1,6 +1,12 @@
 name = "fangcode-relay"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
+account_id = "628d02b5ae7c17e77f2f450d6ea2f703"
+
+# 固定中继地址：https://fc.fanggame.company（客户端硬编码该地址；本地调试可用 localStorage fc:relay:override 覆盖）
+routes = [
+  { pattern = "fc.fanggame.company", custom_domain = true },
+]
 
 [[durable_objects.bindings]]
 name = "ROOM"

@@ -1,6 +1,6 @@
 // FangCode · 富成果视图：图表 / Markdown / 网页 / SVG / 表格 / 代码 / 图片，统一在侧边栏和创作台渲染
 import React, { useMemo, useState } from 'react';
-import type { ArtifactItem } from '../core/store';
+import { useApp, type ArtifactItem } from '../core/store';
 import { normalizeChartSpec, type ChartSpec } from '../core/artifacts';
 import { Markdown } from './Markdown';
 import { Icon } from './Icon';
@@ -158,6 +158,40 @@ function TableView({ rows }: { rows: string[][] }) {
   );
 }
 
+function safeFileName(title: string, ext: string): string {
+  const base = (title || 'artifact').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'artifact';
+  return /\.[a-z0-9]{2,6}$/i.test(base) ? base : `${base}.${ext}`;
+}
+
+function downloadArtifact(art: ArtifactItem): void {
+  const content = art.content || '';
+  const kind = art.kind;
+  const extMap: Record<string, [string, string]> = {
+    html: ['.html', 'text/html;charset=utf-8'], svg: ['.svg', 'image/svg+xml;charset=utf-8'],
+    markdown: ['.md', 'text/markdown;charset=utf-8'], csv: ['.csv', 'text/csv;charset=utf-8'],
+    table: ['.csv', 'text/csv;charset=utf-8'], json: ['.json', 'application/json;charset=utf-8'],
+    chart: ['.json', 'application/json;charset=utf-8'], code: ['.txt', 'text/plain;charset=utf-8'],
+    text: ['.txt', 'text/plain;charset=utf-8'], image: ['.png', 'image/png'],
+    video: ['.mp4', 'video/mp4'], audio: ['.mp3', 'audio/mpeg'],
+  };
+  const [ext, mime] = extMap[kind] ?? ['.txt', 'text/plain;charset=utf-8'];
+  const name = safeFileName(art.title, ext);
+  try {
+    if ((kind === 'image' || kind === 'video' || kind === 'audio') && /^(data:|blob:|https?:)/i.test(content)) {
+      const a = document.createElement('a');
+      a.href = content; a.download = name; a.rel = 'noopener'; a.click();
+      return;
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } catch {
+    useApp.getState().toast('下载失败，请复制内容后保存', 'warn');
+  }
+}
+
 export function ArtifactView({ artifact, compact = false }: { artifact: ArtifactItem; compact?: boolean }) {
   const [tab, setTab] = useState<'preview' | 'source'>('preview');
   const [, wakeTick] = useState(0);
@@ -186,7 +220,10 @@ export function ArtifactView({ artifact, compact = false }: { artifact: Artifact
         {kind === 'chart' && chart ? <ChartView spec={chart} /> : kind === 'markdown' ? <div className="art-md"><Markdown text={content} /></div>
           : heavyRestored ? sleepBox
           : kind === 'html' || kind === 'svg' ? <iframe className="art-html" sandbox="allow-scripts" srcDoc={kind === 'svg' ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;background:#fff">${content}</body></html>` : content} title={artifact.title} />
-            : kind === 'table' || kind === 'csv' ? <TableView rows={rows} /> : kind === 'image' ? <img className="preview-img" src={content} alt={artifact.title} /> : <pre className="tool-io">{content.slice(0, 4000)}</pre>}
+            : kind === 'table' || kind === 'csv' ? <TableView rows={rows} /> : kind === 'image' ? <img className="preview-img" src={content} alt={artifact.title} />
+            : kind === 'video' ? <video className="preview-img" src={content} controls preload="metadata" playsInline />
+              : kind === 'audio' ? <audio style={{ width: '100%' }} src={content} controls preload="metadata" />
+                : <pre className="tool-io">{content.slice(0, 4000)}</pre>}
       </div>
     );
   }
@@ -209,6 +246,7 @@ export function ArtifactView({ artifact, compact = false }: { artifact: Artifact
           </div>
         )}
         <button className="btn small icon ghost" data-tip="复制内容" onClick={() => { void navigator.clipboard?.writeText(content); }}><Icon name="copy" size={12} /></button>
+        <button className="btn small icon ghost" data-tip="下载产物" data-ui="artifact-download" onClick={() => downloadArtifact(artifact)}><Icon name="download" size={13} /></button>
       </div>
       <div className="art-body">
         {tab === 'source' ? <pre className="tool-io art-src">{source.slice(0, 30000)}</pre> : (
@@ -223,7 +261,9 @@ export function ArtifactView({ artifact, compact = false }: { artifact: Artifact
             : kind === 'html' || kind === 'svg' ? <iframe className="art-html" sandbox="allow-scripts" srcDoc={svgDoc} title={artifact.title} />
               : kind === 'table' || kind === 'csv' ? <TableView rows={rows} />
                 : kind === 'image' ? <div className="v-image"><img className="v-img" src={content} alt={artifact.title} /></div>
-                  : codeLike ? <pre className="tool-io art-src">{content.slice(0, 30000)}</pre>
+                  : kind === 'video' ? <div className="v-media"><video className="v-img" src={content} controls preload="metadata" playsInline /></div>
+                    : kind === 'audio' ? <div className="v-media v-audio"><Icon name="music" size={28} /><b>{artifact.title}</b><audio src={content} controls preload="metadata" /></div>
+                      : codeLike ? <pre className="tool-io art-src">{content.slice(0, 30000)}</pre>
                     : <div className="art-md"><Markdown text={content} /></div>
         )}
       </div>

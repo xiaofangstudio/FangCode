@@ -71,15 +71,39 @@ export function chartKindLabel(type: string): string {
 const kindLabels: Record<string, string> = { chart: '图表', markdown: '文档', html: '网页', svg: '矢量图', table: '表格', csv: 'CSV', code: '代码', json: 'JSON', image: '图片' };
 export const artifactKindLabel = (kind: string) => kindLabels[kind] ?? kind;
 
-export function pushArtifact(kind: string, title: string, content: string, opts: { sessionId?: string; mime?: string; autoOpen?: boolean } = {}): string {
+export function pushArtifact(kind: string, title: string, content: string, opts: { sessionId?: string; mime?: string; autoOpen?: boolean; width?: number; height?: number } = {}): string {
   const id = 'ar_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const s = useApp.getState();
-  const item: ArtifactItem = { id, kind, title: title || artifactKindLabel(kind), ts: Date.now(), content, sessionId: opts.sessionId ?? s.activeSessionId, mime: opts.mime };
+  const item: ArtifactItem = { id, kind, title: title || artifactKindLabel(kind), ts: Date.now(), content, sessionId: opts.sessionId ?? s.activeSessionId, mime: opts.mime, width: opts.width, height: opts.height };
   useApp.setState({ artifacts: [item, ...s.artifacts].slice(0, 80) });
   if (opts.autoOpen) {
     try { useWorkspace.getState().openArtifact(id, { title: item.title }); } catch { /* ignore */ }
   }
   return id;
+}
+
+export function artifactLocalLink(id: string): string {
+  return `artifact://${id}`;
+}
+
+/** 解析对话里的本地产物链接：artifact://id / artifact:id / fc-artifact://id */
+export function artifactIdFromHref(href: string): string {
+  const h = String(href || '').trim();
+  const m = h.match(/^(?:artifact|fc-artifact):\/\/?([A-Za-z0-9_-]+)/i) || h.match(/^artifact:([A-Za-z0-9_-]+)/i);
+  return m ? m[1] : '';
+}
+
+export function isArtifactHref(href: string): boolean {
+  return !!artifactIdFromHref(href);
+}
+
+/** 方形图 / 大横图进入最多 3 列的横排图组；竖图、长图保持单列 */
+export function isGalleryTile(w: number, h: number): boolean {
+  if (!w || !h || w <= 0 || h <= 0) return false;
+  const ratio = w / h;
+  const square = ratio >= 0.78 && ratio <= 1.28;
+  const largeLandscape = ratio > 1.28 && w >= 1000;
+  return square || largeLandscape;
 }
 
 export function findArtifact(id: string): ArtifactItem | undefined {

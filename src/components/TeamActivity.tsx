@@ -93,7 +93,7 @@ export function TeamAssignDialog({ team, onClose, defaultMemberId }: { team: Age
     <div className="xft-overlay" data-ui="team-assign" onMouseDown={(e) => { if (e.target === e.currentTarget && phase !== 'working') onClose(); }}>
       <div className="xft-modal xja-assign-modal" role="dialog" aria-modal="true" aria-label="派活给团队成员">
         <div className="xft-head">
-          <div className="xft-title"><Icon name="send" size={14} /><b>派活</b><span className="faint">{team.emoji} {team.name}</span></div>
+          <div className="xft-title"><Icon name="send" size={14} /><b>派活</b><span className="faint xft-title-team"><Icon name={team.icon} size={11} sw={1.6} />{team.name}</span></div>
           <button className="btn small ghost" onClick={onClose} disabled={phase === 'working'} aria-label="关闭" data-ui="team-assign-close"><Icon name="x" size={13} /></button>
         </div>
         <div className="xja-assign-body">

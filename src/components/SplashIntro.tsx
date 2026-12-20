@@ -429,6 +429,7 @@ export function SplashIntro({ dark }: { dark: boolean }) {
 
         {/* ⑦ 穿门闪白 */}
         <div className="sp-flash" ref={flashRef} />
+        <div className="sp-skip">点击任意处跳过</div>
       </div>
     </div>
   );

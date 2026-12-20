@@ -602,7 +602,7 @@ export function LeftPanel() {
   const fsOn = useApp((s) => s.fsOn);
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [panel]);
-  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格', mcp: 'MCP 服务', git: 'Git 提交树', xiaofang: '小方', a2a: 'A2A 协作', tools: '工具所有权', studio: '创作工作台', terminal: '终端' };
+  const titles: Record<string, string> = { sessions: '会话', models: '模型与供应商', skills: '专业技能', agents: '集群', engines: '引擎', heatmap: 'AI 热力图', settings: '设置', glossary: '专业术语库', assets: 'AI 人格', mcp: 'MCP 服务', git: 'Git 提交树', xiaofang: '小方', team: 'Agent Team', a2a: 'A2A 协作', tools: '工具所有权', studio: '创作工作台', terminal: '终端' };
   const onCloseFullscreen = closeFullscreenFlow;
   return (
     <>
@@ -614,7 +614,7 @@ export function LeftPanel() {
       )}
       {panel !== 'sessions' && (
         <div className="panel-head" data-ui="left-panel-head">
-          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets', mcp: 'terminal2', git: 'git-branch', xiaofang: 'circle-dot', a2a: 'globe', tools: 'shield', studio: 'palette', terminal: 'terminal2' }[panel]} size={15} />
+          <Icon name={{ sessions: 'chat', models: 'model', skills: 'skills', agents: 'agents', engines: 'sparkles', heatmap: 'heatmap', settings: 'settings', glossary: 'glossary', assets: 'assets', mcp: 'terminal2', git: 'git-branch', xiaofang: 'circle-dot', team: 'briefcase', a2a: 'globe', tools: 'shield', studio: 'palette', terminal: 'terminal2' }[panel]} size={15} />
           <span className="grow">{titles[panel]}</span>
           <button className="btn small ghost" onClick={() => useApp.getState().setPanel('sessions')} data-tip="回到会话列表"><Icon name="x" size={13} /></button>
         </div>
@@ -636,6 +636,12 @@ export function LeftPanel() {
         {panel === 'tools' && <ToolsPanel />}
         {panel === 'studio' && <StudioPanel />}
         {panel === 'terminal' && <TerminalPanel />}
+        {panel === 'team' && (
+          <div className="col" style={{ gap: 8 }} data-ui="team-side-hint">
+            <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.6 }}>Agent Team 已在主区域打开为独立工作台：团队名册、集群并跑、协作动态和管理入口都在那里。</div>
+            <button className="btn small primary" onClick={() => { useApp.getState().setLayout({ leftVisible: false }); }}><Icon name="briefcase" size={12} />回到 Agent Team 工作台</button>
+          </div>
+        )}
       </div>
     </>
   );

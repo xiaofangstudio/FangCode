@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import { useLocalImage } from './FileChip';
 import { useWorkspace } from '../core/workspace';
+import { ArtifactGallery, ArtifactInlineImage, ArtifactLink, isArtifactHref } from './ArtifactInline';
 
 async function copyText(t: string): Promise<boolean> {
   try { await navigator.clipboard.writeText(t); return true; }
@@ -19,7 +20,7 @@ function CodeBlock({ lang, code, streaming }: { lang?: string; code: string; str
   const [done, setDone] = useState(false);
   return (
     <div className="code-wrap" data-ui="code-block">
-      <pre data-lang={lang}><code>{code}</code></pre>
+      <pre data-lang={lang} data-select-scope="code" data-scope-name={lang ? `代码 · ${lang}` : '代码'}><code>{code}</code></pre>
       {!streaming && (
         <button className="code-copy" type="button" onClick={async () => { const ok = await copyText(code); if (ok) { setDone(true); window.setTimeout(() => setDone(false), 1200); } }}>{done ? '已复制' : '复制'}</button>
       )}
@@ -35,7 +36,9 @@ function openHref(href: string): void {
 }
 
 function MdImage({ src, alt }: { src: string; alt?: string }) {
-  const { url, err } = useLocalImage(src);
+  const isArt = isArtifactHref(src);
+  const { url, err } = useLocalImage(isArt ? undefined : src);
+  if (isArt) return <ArtifactInlineImage href={src} alt={alt} />;
   if (err) return <span className="md-img-err">{alt || '图片'}（无法预览）</span>;
   if (!url) return <span className="md-img-err">加载图片…</span>;
   return (
@@ -63,10 +66,13 @@ function inline(text: string, streaming: boolean, keyBase: string): React.ReactN
   while ((m = re.exec(text))) {
     if (m.index > last) pushPlain(text.slice(last, m.index));
     if (m[2] !== undefined) {
-      nodes.push(<MdImage key={`${keyBase}-i${i++}`} src={m[2]} alt={m[1]} />);
+      nodes.push(isArtifactHref(m[2])
+        ? <ArtifactLink key={`${keyBase}-i${i++}`} href={m[2]} label={m[1]} />
+        : <MdImage key={`${keyBase}-i${i++}`} src={m[2]} alt={m[1]} />);
     } else if (m[4] !== undefined) {
       const href = m[4];
-      nodes.push(<a key={`${keyBase}-a${i++}`} className="md-link" href={href} title={href} onClick={(e) => { e.preventDefault(); openHref(href); }}>{m[3]}</a>);
+      if (isArtifactHref(href)) nodes.push(<ArtifactLink key={`${keyBase}-a${i++}`} href={href} label={m[3]} />);
+      else nodes.push(<a key={`${keyBase}-a${i++}`} className="md-link" href={href} title={href} onClick={(e) => { e.preventDefault(); openHref(href); }}>{m[3]}</a>);
     } else {
       const tok = m[0];
       if (tok.startsWith('`')) nodes.push(<code key={`${keyBase}-c${i++}`}>{tok.slice(1, -1)}</code>);
@@ -100,7 +106,21 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
     if (inCode) { code.push(line); continue; }
     if (/^\s*$/.test(line)) { flushList(); continue; }
     const img = line.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/);
-    if (img) { flushList(); out.push(<div className="md-img-wrap" key={`k${k++}`}><MdImage src={img[2]} alt={img[1]} /></div>); continue; }
+    if (img) {
+      flushList();
+      const items: { src: string; alt: string }[] = [{ src: img[2], alt: img[1] }];
+      // 连续图片之间即使有空行也视为同一图组，保证方图/大图能横向排成一行（最多 3 张）
+      let j = i + 1;
+      while (j < lines.length) {
+        if (!lines[j].trim()) { j++; continue; }
+        const next = lines[j].match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/);
+        if (!next) break;
+        items.push({ src: next[2], alt: next[1] });
+        i = j; j++;
+      }
+      out.push(<ArtifactGallery key={`k${k++}`} items={items} />);
+      continue;
+    }
     if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { flushList(); out.push(<hr key={`k${k++}`} className="md-hr" />); continue; }
     const h = line.match(/^(#{1,4})\s+(.*)$/);
     if (h) { flushList(); out.push(<h3 key={`k${k++}`}>{inline(h[2], streaming, `h${k}`)}</h3>); continue; }
@@ -145,5 +165,5 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
   }
   if (inCode) out.push(<CodeBlock key={`k${k++}`} code={code.join('\n')} streaming={streaming} />);
   flushList();
-  return <div className="bubble">{out}</div>;
+  return <div className="bubble" data-select-scope="message" data-scope-name="回复内容">{out}</div>;
 }

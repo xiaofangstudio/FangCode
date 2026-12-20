@@ -1,5 +1,5 @@
 // FangCode · 应用外壳：启动页、顶栏、图标条、三栏布局（可被 AI 自改）、状态栏、快捷键
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useApp } from './core/store';
 import { stop } from './core/engine';
 import { AppLogo, Icon } from './components/Icon';
@@ -21,7 +21,9 @@ import { startScheduler } from './core/scheduler';
 import { applyFullscreen, closeFullscreenFlow, syncFullscreen, toggleFullscreen } from './core/fullscreen';
 import { bootPlugins, registerPluginDropHandlers } from './core/plugins';
 import { nativeAppMemory } from './core/native';
-import { startRemoteBridge, stopRemoteBridge } from './core/remote';
+import { startRemoteBridge, stopRemoteBridge, useRemote } from './core/remote';
+import { RemotePairDialog } from './components/RemotePair';
+import { useRuntime } from './core/runtime';
 
 export { openLocalFolderAsWorkspace } from './core/project';
 
@@ -49,8 +51,9 @@ function applyTokens(t: ReturnType<typeof useApp.getState>['tokens'], dark = fal
   r.setProperty('--glass-blur', `blur(${t.glassBlur}px) saturate(1.1)`);
 }
 
-function TopBar() {
+function TopBar({ onOpenRemote }: { onOpenRemote: () => void }) {
   const layout = useApp((s) => s.layout);
+  const remote = useRemote();
   const themeMode = useApp((s) => s.settings.themeMode ?? 'light');
   const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   useEffect(() => {
@@ -78,6 +81,7 @@ function TopBar() {
       {sessionTitle && <><span className="topbar-sep">/</span><span className="topbar-title">{sessionTitle}</span></>}
       <span className="grow" />
       {running && <span className="chip signal"><span className="status-dot" style={{ width: 6, height: 6 }} />运行中</span>}
+      <button className={`tb-icon tb-remote${remote.status === 'connected' ? ' on' : ''}${remote.mobileOnline ? ' mobile-on' : ''}`} data-tip={remote.mobileOnline ? '手机端在线 · 点击查看配对' : '手机端配对（扫码连接手机）'} aria-label="手机端配对" data-ui="topbar-remote" onClick={onOpenRemote}><Icon name="smartphone" size={16} /><span className="tb-remote-dot" /></button>
       <button className="tb-icon" data-tip={dark ? '切换到浅色模式' : '切换到深色模式'} aria-label="切换明暗主题" data-ui="theme-toggle" onClick={() => useApp.getState().setSettings({ themeMode: dark ? 'light' : 'dark' })}><Icon name={dark ? 'sun' : 'moon'} size={16} /></button>
       <button className={`tb-icon ${deckOpen ? 'on' : ''}`} data-tip="侧边页：查看器 / 无限画布" aria-label="侧边页" data-ui="deck-toggle" onClick={() => useWorkspace.getState().toggleDeck()}><Icon name="layers" size={16} /></button>
       <div className="tb-more" ref={moreRef}>
@@ -98,8 +102,9 @@ function TopBar() {
   );
 }
 
-const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'mcp' | 'git' | 'xiaofang' | 'studio' | 'a2a' | 'tools' | 'terminal'; icon: string; label: string }[] = [
+const RAIL_ITEMS: { id: 'sessions' | 'models' | 'skills' | 'agents' | 'engines' | 'heatmap' | 'glossary' | 'mcp' | 'git' | 'xiaofang' | 'team' | 'studio' | 'a2a' | 'tools' | 'terminal'; icon: string; label: string }[] = [
   { id: 'xiaofang', icon: 'circle-dot', label: '小方' },
+  { id: 'team', icon: 'briefcase', label: 'Agent Team' },
   { id: 'sessions', icon: 'chat', label: '会话' },
   { id: 'terminal', icon: 'terminal2', label: '终端' },
   { id: 'studio', icon: 'palette', label: '创作工作台' },
@@ -123,13 +128,22 @@ function Rail() {
   return (
     <nav className="rail" data-ui="rail" aria-label="主导航">
       <button className="rail-new" data-ui="new-session" data-tip="新建任务（Ctrl+N）" aria-label="新建任务" onClick={() => { useApp.getState().newSession(); useApp.getState().setPanel('sessions'); useApp.getState().setLayout({ leftVisible: true }); window.setTimeout(() => window.dispatchEvent(new Event('fc:composer-focus')), 60); }}><Icon name="plus" size={18} sw={2.2} /></button>
-      {!leftOnRight && RAIL_ITEMS.map((it) => (
-        <button key={it.id} className={`rail-btn ${it.id === 'xiaofang' ? (xfOpen ? 'active' : '') : (panel === it.id && layout.leftVisible && !xfOpen ? 'active' : '')}`} data-tip={it.label} aria-label={it.label}
+      {!leftOnRight && RAIL_ITEMS.map((it) => {
+        const active = it.id === 'xiaofang' ? xfOpen : it.id === 'team' ? (panel === 'team' && !xfOpen) : (panel === it.id && layout.leftVisible && !xfOpen);
+        return (
+        <button key={it.id} className={`rail-btn ${active ? 'active' : ''}`} data-tip={it.label} aria-label={it.label} data-ui={`rail-${it.id}`}
           onClick={() => {
             const st = useApp.getState();
             if (it.id === 'xiaofang') {
               // 再点一次当前已展开的小方就退出小方页
               st.setXiaofangOpen(!st.xiaofangOpen);
+              return;
+            }
+            if (it.id === 'team') {
+              // Agent Team 独立工作台：直接占满主区，不挤压左栏
+              st.setXiaofangOpen(false);
+              st.setPanel('team');
+              st.setLayout({ leftVisible: false });
               return;
             }
             const same = !st.xiaofangOpen && st.activePanel === it.id && st.layout.leftVisible;
@@ -139,7 +153,8 @@ function Rail() {
           }}>
           <span className="rail-ind" /><Icon name={it.icon} size={18} />
         </button>
-      ))}
+        );
+      })}
       <button className={`rail-btn ${panel === 'settings' && layout.leftVisible && !xfOpen ? 'active' : ''}`} data-tip={panel === 'settings' && layout.leftVisible && !xfOpen ? '收起设置' : '设置'} aria-label="设置" onClick={() => {
         const st = useApp.getState();
         const same = !st.xiaofangOpen && st.activePanel === 'settings' && st.layout.leftVisible;
@@ -235,11 +250,28 @@ function StatusBar() {
     return sess ? sess.messages.reduce((n, m) => n + (m.tokens?.in ?? 0) + (m.tokens?.out ?? 0), 0) : 0;
   });
   const stale = catalogStaleDays();
+  const rt = useRuntime();
   return (
     <footer className="statusbar" data-ui="statusbar">
       <span className="status-item"><span className={`status-dot ${running ? '' : 'idle'}`} /><b>{model}</b></span>
       <span className="sep" />
       <span className="status-item">token <b>{tokens.toLocaleString('zh-CN')}</b></span>
+      {rt.active && (
+        <>
+          <span className="sep" />
+          <span className="status-item" data-ui="status-stage" title={rt.detail}>
+            <span className="status-stage-dot" />{rt.label}{rt.detail ? ` · ${rt.detail}` : ''}
+          </span>
+          <span className="sep" />
+          <span className="status-item" data-ui="status-tps"><Icon name="zap" size={11} /> <b>{rt.tokensPerSec.toFixed(1)}</b> tok/s</span>
+          {(rt.files > 0 || rt.added > 0 || rt.removed > 0) && (
+            <>
+              <span className="sep" />
+              <span className="status-item" data-ui="status-code">改动 <b>+{rt.added} -{rt.removed}</b> · {rt.files} 文件</span>
+            </>
+          )}
+        </>
+      )}
       {queued > 0 && <><span className="sep" /><span className="status-item" data-ui="status-queue">队列 <b>{queued}</b></span></>}
       <span className="sep" />
       <span className="status-item" data-ui="status-balance">余额 <b>{balance.state === 'ok' ? balance.amount : balance.state === 'loading' ? '读取中…' : balance.state === 'error' ? '读取失败' : '不可读'}</b></span>
@@ -256,6 +288,7 @@ export default function App() {
   const settings = useApp((s) => s.settings);
   const [booted, setBooted] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
+  const [remoteOpen, setRemoteOpen] = useState(false);
   const [sysDark, setSysDark] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   const themeMode = settings.themeMode ?? 'light';
   const resolvedTheme: 'light' | 'dark' = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode === 'dark' ? 'dark' : 'light';
@@ -263,22 +296,22 @@ export default function App() {
   const deckMaximized = useWorkspace((s) => s.deckMaximized);
   const deckPeek = useWorkspace((s) => s.deckPeek);
   const chatCollapsed = deckOpen && deckMaximized && !deckPeek;
-  const [chatStage, setChatStage] = useState<'normal' | 'card' | 'dot'>('normal');
-  const [cardScale, setCardScale] = useState(0.16);
+  // 对话区展开时直接缩成右下/左下角的 36px 圆形按钮：不经过「小卡片」中间态，也不把整块复杂 DOM 缩成缩略图。
+  const [chatMorph, setChatMorph] = useState<{ sx: number; sy: number } | null>(null);
   const mainSlotRef = useRef<HTMLDivElement>(null);
 
-  // 侧边栏最大化：对话先缩成左下角小卡片，再收成一个可点击展开的小圆点
-  useEffect(() => {
-    if (!chatCollapsed) { setChatStage('normal'); return; }
+  useLayoutEffect(() => {
+    if (!chatCollapsed) { setChatMorph(null); return; }
     const el = mainSlotRef.current;
-    if (el) {
+    if (!el) return;
+    const measure = () => {
       const w = Math.max(1, el.offsetWidth);
       const h = Math.max(1, el.offsetHeight);
-      setCardScale(Math.max(0.06, Math.min(0.28, Math.min(176 / w, 118 / h))));
-    }
-    setChatStage('card');
-    const t = window.setTimeout(() => setChatStage('dot'), 680);
-    return () => window.clearTimeout(t);
+      setChatMorph({ sx: 36 / w, sy: 36 / h });
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
   }, [chatCollapsed]);
 
   // 点击小圆点展开对话后，鼠标离开对话区/侧边栏/浮层一段时间，再次自动最大化侧边栏
@@ -300,6 +333,12 @@ export default function App() {
   useEffect(() => {
     startRemoteBridge();
     return () => stopRemoteBridge();
+  }, []);
+
+  useEffect(() => {
+    const onOpenRemote = () => setRemoteOpen(true);
+    window.addEventListener('fc:open-remote', onOpenRemote);
+    return () => window.removeEventListener('fc:open-remote', onOpenRemote);
   }, []);
 
   useEffect(() => {
@@ -333,10 +372,27 @@ export default function App() {
     const onFsSync = () => { void syncFullscreen(); };
     window.addEventListener('focus', onFsSync);
     document.addEventListener('fullscreenchange', onFsSync);
-    const bootAt = motion === 'off' ? 260 : motion === 'lite' ? 760 : SPLASH_MS - 320;
-    const goneAt = motion === 'off' ? 280 : motion === 'lite' ? 800 : SPLASH_MS;
+    // 开场动画：冷启动完整播放一次；半小时内再次启动、点击或按任意键直接进入主界面（不再每次苦等 5.6 秒）
+    let seenAt = 0;
+    try { seenAt = Number(localStorage.getItem('fc_splash_seen_at') || 0); localStorage.setItem('fc_splash_seen_at', String(Date.now())); } catch { /* ignore */ }
+    const quick = motion !== 'off' && Date.now() - seenAt < 30 * 60 * 1000;
+    const fullMs = quick ? 460 : SPLASH_MS;
+    const bootAt = motion === 'off' ? 260 : motion === 'lite' ? 760 : fullMs - 320;
+    const goneAt = motion === 'off' ? 280 : motion === 'lite' ? 800 : fullMs;
+    let finished = false;
+    const finishSplash = () => {
+      if (finished) return;
+      finished = true;
+      setBooted(true);
+      useApp.setState({ booted: true, splashDone: true });
+      setShowSplash(false);
+      window.removeEventListener('pointerdown', finishSplash, true);
+      window.removeEventListener('keydown', finishSplash, true);
+    };
+    window.addEventListener('pointerdown', finishSplash, true);
+    window.addEventListener('keydown', finishSplash, true);
     const t1 = window.setTimeout(() => { setBooted(true); useApp.setState({ booted: true }); }, bootAt);
-    const t2 = window.setTimeout(() => setShowSplash(false), goneAt);
+    const t2 = window.setTimeout(finishSplash, goneAt);
     void refreshBalance();
     bootCatalog();
     bootOpenCode();
@@ -346,6 +402,8 @@ export default function App() {
     return () => {
       window.removeEventListener('focus', onFsSync);
       document.removeEventListener('fullscreenchange', onFsSync);
+      window.removeEventListener('pointerdown', finishSplash, true);
+      window.removeEventListener('keydown', finishSplash, true);
       stopPluginDrop();
       window.clearTimeout(t1); window.clearTimeout(t2); stopScheduler();
     };
@@ -392,12 +450,15 @@ export default function App() {
   const deckLeft = !layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0;
   const deckRight = (layout.leftOnRight && layout.leftVisible ? layout.leftWidth : 0) + (layout.rightVisible ? layout.rightWidth : 0);
   const bodyVars = { '--deck-left': `${deckLeft}px`, '--deck-right': `${deckRight}px` } as React.CSSProperties;
-  const chatDot = chatCollapsed && chatStage === 'dot';
+  const chatMorphing = chatCollapsed && !!chatMorph;
+  const mainStyle = chatMorphing
+    ? ({ '--chat-dot-sx': String(chatMorph!.sx), '--chat-dot-sy': String(chatMorph!.sy) } as React.CSSProperties)
+    : undefined;
 
   return (
     <div className={`app${booted ? '' : ' is-booting'}${fsOn && !layout.leftVisible ? ' fs-float' : ''}`} data-motion={settings.motionLevel} data-ui="root">
       {showSplash && <SplashIntro dark={resolvedTheme === 'dark'} />}
-      <TopBar />
+      <TopBar onOpenRemote={() => setRemoteOpen(true)} />
       {fsOn && !layout.leftVisible && (
         <div className="fs-close-fab" data-ui="fullscreen-bar-float">
           <button className="fs-close-btn" data-ui="fullscreen-close" data-tip="关闭软件" aria-label="关闭软件" onClick={closeFullscreenFlow}><Icon name="x" size={15} sw={2.2} /></button>
@@ -410,13 +471,13 @@ export default function App() {
             if (k === 'left') return <React.Fragment key="left">{leftEl}{layout.leftVisible && <Resizer side="left" onDrag={setLeftW} />}</React.Fragment>;
             if (k === 'right') return <React.Fragment key="right">{layout.rightVisible && <Resizer side="right" onDrag={setRightW} />}{rightEl}</React.Fragment>;
             return (
-              <div key="main" ref={mainSlotRef} className={`main-slot${chatCollapsed && chatStage === 'card' ? ' chat-card' : ''}${chatDot ? ' chat-dot' : ''}`} style={{ '--chat-card-scale': String(cardScale) } as React.CSSProperties}>
+              <div key="main" ref={mainSlotRef} className={`main-slot${chatMorphing ? ' chat-collapsing' : ''}`} style={mainStyle}>
                 <MainPanel />
               </div>
             );
           })}
           <SideDeck />
-          {chatDot && (
+          {chatCollapsed && (
             <button className="deck-chat-dot" data-ui="deck-chat-dot" data-tip="点击展开对话" aria-label="点击展开对话" onPointerDown={(e) => { if (e.button !== 0) return; e.preventDefault(); useWorkspace.getState().setDeckPeek(true); }} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); useWorkspace.getState().setDeckPeek(true); } }}>
               <Icon name="chat" size={15} />
             </button>
@@ -426,6 +487,7 @@ export default function App() {
       {layout.statusBarVisible && <StatusBar />}
       <CommandPalette />
       <Dialogs />
+      {remoteOpen && <RemotePairDialog onClose={() => setRemoteOpen(false)} />}
       <TooltipLayer />
     </div>
   );

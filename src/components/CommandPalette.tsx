@@ -20,6 +20,9 @@ export function CommandPalette() {
     const s = useApp.getState();
     const list: Cmd[] = [
       { id: 'new', title: '新建会话', icon: 'plus', run: () => useApp.getState().newSession() },
+      { id: 'p-xiaofang', title: '打开小方（总控 Agent）', icon: 'circle-dot', run: () => { useApp.getState().setXiaofangOpen(true); } },
+      { id: 'p-team', title: '打开 Agent Team 工作台', icon: 'briefcase', run: () => { useApp.getState().setXiaofangOpen(false); useApp.getState().setPanel('team'); useApp.getState().setLayout({ leftVisible: false }); } },
+      { id: 'remote-pair', title: '手机端配对（扫码连接手机）', icon: 'smartphone', hint: '无需账号 · 跨网络', run: () => window.dispatchEvent(new Event('fc:open-remote')) },
       { id: 'p-sessions', title: '打开面板：会话', icon: 'chat', run: () => useApp.getState().setPanel('sessions') },
       { id: 'p-models', title: '打开面板：模型与供应商', icon: 'model', run: () => useApp.getState().setPanel('models') },
       { id: 'p-engines', title: '打开面板：引擎库', icon: 'sparkles', run: () => useApp.getState().setPanel('engines') },

@@ -104,6 +104,20 @@ export async function nativeQuitApp(): Promise<void> {
   try { window.close(); } catch { /* ignore */ }
 }
 
+/** 导出对话记录：桌面版弹「另存为」，浏览器预览退回下载 */
+export async function nativeSaveExportFile(name: string, data: string): Promise<string | null> {
+  if (isTauri()) return (await nativeInvoke<string | null>('save_export_file', { name, data })) ?? null;
+  try {
+    const blob = new Blob([data], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name || 'FangCode-chat-export.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return name || 'FangCode-chat-export.json';
+  } catch { return null; }
+}
+
 export async function nativeHeatmap(): Promise<{ usage: { date: string; model: string; tokens: number; cost: number; calls: number }[]; edits: { summary: string; count: number; lastTs: number }[] } | null> {
   if (!isTauri()) return null;
   try { return await nativeInvoke('heatmap_query'); } catch { return null; }

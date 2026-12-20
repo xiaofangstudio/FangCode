@@ -13,7 +13,7 @@ import { createSchedule, fmtDue } from './scheduler';
 import { callMcpTool, mcpCatalog } from './mcp';
 import { pushArtifact as busPushArtifact, normalizeChartSpec, chartKindLabel } from './artifacts';
 import { pluginSummaryForTool, savePluginFromSpec } from './plugins';
-import { activeTeam, useTeam } from './team';
+import { activeTeam, AVATAR_ICONS, resolveIconName, useTeam } from './team';
 
 export interface ToolCtx { sessionId: string; agentName?: string; readFiles: Map<string, Set<number>>; searchedSymbols: Set<string> }
 export interface ToolResult { ok: boolean; content: string; summary?: string }
@@ -140,9 +140,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function pushArtifact(kind: string, title: string, content: string): string {
-  return busPushArtifact(kind, title, content);
+function pushArtifact(kind: string, title: string, content: string, opts?: { width?: number; height?: number }): string {
+  return busPushArtifact(kind, title, content, opts);
 }
+const localArtifactLink = (id: string) => `artifact://${id}`;
 
 // ---------- 工具定义 ----------
 export const TOOLS: ToolDef[] = [
@@ -547,9 +548,9 @@ export const TOOLS: ToolDef[] = [
         return fail(J({ ok: false, error: r.error, model: r.model, modelName: r.modelName, protocol: r.protocol, warnings: r.warnings }));
       }
       const artTitle = `${r.artifactTitle || (a.name ? String(a.name) + '.png' : '生成图片')} · ${r.model}`;
-      const artId = pushArtifact('image', artTitle, r.previewDataUrl);
+      const artId = pushArtifact('image', artTitle, r.previewDataUrl, { width: r.width, height: r.height });
       const payload = {
-        ok: true, artifactId: artId, modelName: r.modelName, model: r.model, protocol: r.protocol,
+        ok: true, artifactId: artId, local_link: localArtifactLink(artId), modelName: r.modelName, model: r.model, protocol: r.protocol,
         path: r.path, saved: r.saved, width: r.width, height: r.height, bytes: r.bytes, ratio: r.ratio,
         alpha: r.alpha, alphaHasRealTransparency: !!r.alpha?.hasAlpha, warnings: r.warnings,
         preview: `artifact:${artId}`,
@@ -575,8 +576,8 @@ export const TOOLS: ToolDef[] = [
       const img = await loadImage(a.url); const sc = Math.max(1, Math.min(16, Number(a.scale ?? 2)));
       const c = document.createElement('canvas'); c.width = Math.round(a.w * sc); c.height = Math.round(a.h * sc);
       const g = c.getContext('2d')!; g.imageSmoothingEnabled = sc < 4 ? true : false; g.drawImage(img, a.x, a.y, a.w, a.h, 0, 0, c.width, c.height);
-      const id = pushArtifact('image', `裁剪放大 ${a.w}×${a.h} @${sc}x`, c.toDataURL('image/png'));
-      return ok(J({ id, width: c.width, height: c.height, scale: sc }), '已生成放大图');
+      const id = pushArtifact('image', `裁剪放大 ${a.w}×${a.h} @${sc}x`, c.toDataURL('image/png'), { width: c.width, height: c.height });
+      return ok(J({ id, artifact_id: id, local_link: localArtifactLink(id), width: c.width, height: c.height, scale: sc }), '已生成放大图');
     },
   },
   {
@@ -604,8 +605,8 @@ export const TOOLS: ToolDef[] = [
       const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(String(a.svg));
       const img = await loadImage(url); const c = document.createElement('canvas'); c.width = w * sc; c.height = h * sc;
       c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
-      const id = pushArtifact('image', `SVG 栅格化 ${c.width}×${c.height}`, c.toDataURL('image/png'));
-      return ok(J({ id, width: c.width, height: c.height }));
+      const id = pushArtifact('image', `SVG 栅格化 ${c.width}×${c.height}`, c.toDataURL('image/png'), { width: c.width, height: c.height });
+      return ok(J({ id, artifact_id: id, local_link: localArtifactLink(id), width: c.width, height: c.height }));
     },
   },
   {
@@ -639,8 +640,8 @@ export const TOOLS: ToolDef[] = [
         for (let y = 0; y < H; y++) { const bin = Math.floor((1 - y / H) * (N / 2)); const mag = Math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]); const db = Math.min(1, Math.max(0, (20 * Math.log10(mag + 1e-9) + 60) / 60)); const v = Math.round(238 - db * 170); g.fillStyle = `rgb(${v - 18},${v},${v + 4})`; g.fillRect(x, y, 1, 1); }
       }
       g.fillStyle = 'rgba(14,17,20,.55)'; g.font = '11px monospace'; g.fillText('0s', 4, H - 4); g.fillText('Nyquist ' + (sr / 2) + 'Hz', W - 110, 12);
-      const id = pushArtifact('image', '音频频谱图', c.toDataURL('image/png'));
-      return ok(J({ id, width: W, height: H, sampleRate: sr }), '已生成频谱图');
+      const id = pushArtifact('image', '音频频谱图', c.toDataURL('image/png'), { width: W, height: H });
+      return ok(J({ id, artifact_id: id, local_link: localArtifactLink(id), width: W, height: H, sampleRate: sr }), '已生成频谱图');
     },
   },
   {
@@ -665,9 +666,9 @@ export const TOOLS: ToolDef[] = [
       for (const t of times) {
         await new Promise<void>((res) => { v.currentTime = Math.min(t, Math.max(0, v.duration - 0.05)); v.onseeked = () => res(); });
         const c = document.createElement('canvas'); const w = Math.min(480, v.videoWidth || 480); const h = Math.round(w * (v.videoHeight || 270) / Math.max(1, v.videoWidth || 480)); c.width = w; c.height = h;
-        c.getContext('2d')!.drawImage(v, 0, 0, w, h); ids.push(pushArtifact('image', `视频帧 ${t}s`, c.toDataURL('image/jpeg', 0.82)));
+        c.getContext('2d')!.drawImage(v, 0, 0, w, h); ids.push(pushArtifact('image', `视频帧 ${t}s`, c.toDataURL('image/jpeg', 0.82), { width: w, height: h }));
       }
-      return ok(J({ count: ids.length, artifacts: ids, truncated: times.length >= 24 }), `抽帧 ${ids.length} 张`);
+      return ok(J({ count: ids.length, artifacts: ids, local_links: ids.map(localArtifactLink), truncated: times.length >= 24 }), `抽帧 ${ids.length} 张`);
     },
   },
   {
@@ -681,8 +682,8 @@ export const TOOLS: ToolDef[] = [
       const cw = 320, chh = Math.round(cw * (imgs[0].naturalHeight / Math.max(1, imgs[0].naturalWidth))); const rows = Math.ceil(imgs.length / cols);
       const c = document.createElement('canvas'); c.width = cols * cw; c.height = rows * chh; const g = c.getContext('2d')!; g.fillStyle = '#eef1f4'; g.fillRect(0, 0, c.width, c.height);
       imgs.forEach((im, i) => { g.drawImage(im, (i % cols) * cw, Math.floor(i / cols) * chh, cw, chh); });
-      const id = pushArtifact('image', `联络表 ${imgs.length} 帧`, c.toDataURL('image/jpeg', 0.85));
-      return ok(J({ id, frames: imgs.length, width: c.width, height: c.height }));
+      const id = pushArtifact('image', `联络表 ${imgs.length} 帧`, c.toDataURL('image/jpeg', 0.85), { width: c.width, height: c.height });
+      return ok(J({ id, artifact_id: id, local_link: localArtifactLink(id), frames: imgs.length, width: c.width, height: c.height }));
     },
   },
   {
@@ -881,17 +882,17 @@ export const TOOLS: ToolDef[] = [
     run: (a, ctx) => {
       const spec = normalizeChartSpec(a, String(a.title || '数据图表'));
       const id = busPushArtifact('chart', `${spec.title} · ${chartKindLabel(spec.type)}`, JSON.stringify(spec), { sessionId: ctx.sessionId, autoOpen: true });
-      return ok(J({ artifact_id: id, shown_in_sidebar: true, type: spec.type, labels: spec.labels.length, series: spec.series.map((s) => s.name) }), `图表「${spec.title}」已直接显示在右侧栏`);
+      return ok(J({ artifact_id: id, local_link: localArtifactLink(id), shown_in_sidebar: true, type: spec.type, labels: spec.labels.length, series: spec.series.map((s) => s.name) }), `图表「${spec.title}」已直接显示在右侧栏`);
     },
   },
   {
     name: 'present_artifact', category: 'text',
-    description: '把 Markdown/网页 HTML/SVG/表格 CSV/代码/JSON 成品直接展示在右侧栏（自动打开，无需用户点击）。',
+    description: '把 Markdown/网页 HTML/SVG/表格 CSV/代码/JSON/图片/视频/音频成品直接展示在右侧栏（自动打开，无需用户点击）。',
     params: {
       properties: {
-        kind: { type: 'string', description: 'markdown | html | svg | table | csv | code | json | chart | image' },
+        kind: { type: 'string', description: 'markdown | html | svg | table | csv | code | json | chart | image | video | audio' },
         title: { type: 'string', description: '成果标题' },
-        content: { type: 'string', description: '完整内容：Markdown 原文 / HTML / SVG 源码 / CSV / 代码 / 图表 JSON' },
+        content: { type: 'string', description: '完整内容：Markdown 原文 / HTML / SVG 源码 / CSV / 代码 / 图表 JSON；视频与音频可传 http(s) 链接、data URL 或本机文件路径' },
         open: { type: 'boolean', description: '是否立即在侧边栏打开，默认 true' },
       },
       required: ['kind', 'title', 'content'],
@@ -908,7 +909,7 @@ export const TOOLS: ToolDef[] = [
         content = JSON.stringify(spec);
       }
       const id = busPushArtifact(kind, title, content, { sessionId: ctx.sessionId, autoOpen: a.open !== false });
-      return ok(J({ artifact_id: id, kind, title, shown_in_sidebar: a.open !== false }), `「${title}」已作为${kind}成果显示在右侧栏`);
+      return ok(J({ artifact_id: id, local_link: localArtifactLink(id), kind, title, shown_in_sidebar: a.open !== false }), `「${title}」已作为${kind}成果显示在右侧栏`);
     },
   },
   {
@@ -922,7 +923,7 @@ export const TOOLS: ToolDef[] = [
     run: (a, ctx) => {
       const title = String(a.title || '文档');
       const id = busPushArtifact('markdown', title, String(a.markdown ?? ''), { sessionId: ctx.sessionId, autoOpen: true });
-      return ok(J({ artifact_id: id, kind: 'markdown', shown_in_sidebar: true }), `文档「${title}」已直接显示在右侧栏`);
+      return ok(J({ artifact_id: id, local_link: localArtifactLink(id), kind: 'markdown', title, shown_in_sidebar: true }), `文档「${title}」已直接显示在右侧栏`);
     },
   },
   // ===== A2A（Agent2Agent）=====
@@ -981,7 +982,7 @@ export const TOOLS: ToolDef[] = [
     params: { properties: {}, required: [] }, example: '{}',
     run: async () => {
       const { teams, activeTeamId } = useTeam.getState();
-      return ok(J({ active_team: activeTeamId, teams: teams.map((t) => ({ id: t.id, name: t.name, emoji: t.emoji, active: t.id === activeTeamId, description: t.description, members: t.members.map((m) => ({ id: m.id, name: m.name, role: m.role, skills: m.skills, model: m.model || '跟随当前' })) })) }), `${teams.length} 个团队，当前：${teams.find((t) => t.id === activeTeamId)?.name || ''}`);
+      return ok(J({ active_team: activeTeamId, teams: teams.map((t) => ({ id: t.id, name: t.name, icon: t.icon, active: t.id === activeTeamId, description: t.description, members: t.members.map((m) => ({ id: m.id, name: m.name, role: m.role, icon: m.avatar.kind === 'icon' ? m.avatar.value : undefined, skills: m.skills, model: m.model || '跟随当前' })) })) }), `${teams.length} 个团队，当前：${teams.find((t) => t.id === activeTeamId)?.name || ''}`);
     },
   },
   {
@@ -1017,9 +1018,9 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'team_member_save', category: 'connector', mutating: true,
-    description: '在指定团队（默认当前团队）新增或更新一位下属成员：姓名、职位、头像 emoji/底色、专长标签、职责提示词、指定模型。',
-    params: { properties: { member: { type: 'string', description: '要修改的成员 id 或姓名；留空则新增' }, team: { type: 'string', description: '团队 id 或名称，默认当前团队' }, name: { type: 'string', description: '成员姓名（新增必填）' }, role: { type: 'string', description: '职位，如 代码审查员' }, emoji: { type: 'string', description: '头像 emoji，如 🛡️' }, color: { type: 'string', description: '头像底色 hex，如 #10B981' }, skills: { type: 'string', description: '专长标签，用顿号/逗号分隔' }, prompt: { type: 'string', description: '职责与工作准则' }, model: { type: 'string', description: '指定模型 id，留空跟随当前模型' } }, required: [] },
-    example: '{"name":"小测","role":"测试工程师","emoji":"🧪","skills":"单元测试、回归、边界用例","prompt":"负责测试验证，输出复现步骤与风险"}',
+    description: '在指定团队（默认当前团队）新增或更新一位下属成员：姓名、职位、头像矢量图标名/底色、专长标签、职责提示词、指定模型。禁止用 Emoji 充当头像或图标。',
+    params: { properties: { member: { type: 'string', description: '要修改的成员 id 或姓名；留空则新增' }, team: { type: 'string', description: '团队 id 或名称，默认当前团队' }, name: { type: 'string', description: '成员姓名（新增必填）' }, role: { type: 'string', description: '职位，如 代码审查员' }, icon: { type: 'string', description: `头像矢量图标名（禁止 Emoji），可选：${AVATAR_ICONS.join('、')}` }, color: { type: 'string', description: '头像底色 hex，如 #10B981' }, skills: { type: 'string', description: '专长标签，用顿号/逗号分隔' }, prompt: { type: 'string', description: '职责与工作准则' }, model: { type: 'string', description: '指定模型 id，留空跟随当前模型' } }, required: [] },
+    example: '{"name":"小测","role":"测试工程师","icon":"flask","skills":"单元测试、回归、边界用例","prompt":"负责测试验证，输出复现步骤与风险"}',
     run: async (a) => {
       const { useTeam } = await import('./team');
       const st = useTeam.getState();
@@ -1039,7 +1040,10 @@ export const TOOLS: ToolDef[] = [
         if (a.prompt) patch.prompt = String(a.prompt).slice(0, 1200);
         if (skillList.length) patch.skills = skillList.slice(0, 12);
         if (a.model !== undefined) patch.model = a.model ? String(a.model) : undefined;
-        if (a.emoji || a.color) patch.avatar = { ...existed.avatar, ...(a.emoji ? { kind: 'emoji', value: String(a.emoji).slice(0, 4) } : {}), ...(a.color ? { color: String(a.color).slice(0, 16) } : {}) };
+        if (a.icon || a.emoji || a.color) {
+          const nextIcon = a.icon || a.emoji ? resolveIconName(a.icon ?? a.emoji, 'agents') : null;
+          patch.avatar = { ...existed.avatar, ...(nextIcon ? { kind: 'icon', value: nextIcon } : {}), ...(a.color ? { color: String(a.color).slice(0, 16) } : {}) };
+        }
         st.updateMember(team.id, existed.id, patch);
         return ok(J({ team: team.name, member: { ...existed, ...patch } }), `已更新成员：${patch.name || existed.name}`);
       }
@@ -1047,7 +1051,7 @@ export const TOOLS: ToolDef[] = [
       if (!name) return fail('新增成员至少需要 name');
       const id = st.addMember(team.id, {
         name: name.slice(0, 20), role: String(a.role || '专员').slice(0, 24),
-        avatar: { kind: 'emoji', value: String(a.emoji || '🤖').slice(0, 4), color: String(a.color || '#00A8CC').slice(0, 16) },
+        avatar: { kind: 'icon', value: resolveIconName(a.icon ?? a.emoji, 'agents'), color: String(a.color || '#00A8CC').slice(0, 16) },
         skills: skillList.slice(0, 12), prompt: String(a.prompt || `你是「${name}」，负责${a.role || '专项任务'}。结论先行，给证据，不编造。`).slice(0, 1200),
         model: a.model ? String(a.model) : undefined,
       });

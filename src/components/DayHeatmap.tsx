@@ -52,7 +52,7 @@ function levelOf(v: number, max: number): 0 | 1 | 2 | 3 | 4 {
   return 4;
 }
 
-const LEVEL_BG = ['var(--flat-2)', 'color-mix(in srgb, var(--signal) 16%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 36%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 60%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 88%, var(--flat-2))'];
+const LEVEL_BG = ['color-mix(in srgb, var(--signal) 8%, var(--flat-3))', 'color-mix(in srgb, var(--signal) 16%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 36%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 60%, var(--flat-2))', 'color-mix(in srgb, var(--signal) 88%, var(--flat-2))'];
 
 function tipOf(c: DayCell): string {
   const d = c.date;

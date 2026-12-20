@@ -23,6 +23,7 @@ import { ToolCard } from './ToolCard';
 import { AskCard } from './AskCard';
 import { appConfirm } from './Dialogs';
 import { XiaofangPanel } from './XiaofangPanel';
+import { TeamHub } from './TeamHub';
 import { compactSessionMessagesAI, effectiveContextTokens, sessionContextBudget } from '../core/context';
 import { startBestVoice, type VoiceStop } from '../core/voice';
 import { advanceDictationAnchor, anchorFromTextarea, composeDictation, joinSpoken, type CaretRange, type DictationAnchor } from '../core/dictation';
@@ -1155,7 +1156,7 @@ const MessageView = React.memo(function MessageView({ sessionId, msg, isLast, ru
           <span className="faint" style={{ fontSize: 11 }}>{new Date(msg.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
           <span className="faint" style={{ fontSize: 11 }}>你</span>
         </div>
-        <div className="bubble">{msg.content}</div>
+        <div className="bubble" data-select-scope="message" data-scope-name="消息内容">{msg.content}</div>
         {!running && (
           <div className="msg-actions" data-ui="msg-actions-user">
             <button className="msg-act" onClick={() => void copyPlain(msg.content)}><Icon name="copy" size={12} />复制</button>
@@ -1254,9 +1255,13 @@ export function MainPanel() {
   const settings = useApp((s) => s.settings);
   const tokens = useApp((s) => s.tokens);
   const xiaofangOpen = useApp((s) => s.xiaofangOpen);
+  const activePanel = useApp((s) => s.activePanel);
   const [openActivity, setOpenActivity] = useState<string | null>(null);
   const autoOpenedRef = useRef<string | null>(null);
   const followRef = useRef(true);
+  // 自动贴底期间短暂忽略 scroll 事件，避免布局抖动/滚动锚定把「跟随中」误判成用户手动上滚
+  const autoScrollGuardRef = useRef(0);
+  const pinRafRef = useRef(0);
 
   const lastUserTs = useMemo(() => {
     const u = [...session.messages].reverse().find((m) => m.role === 'user');
@@ -1300,13 +1305,28 @@ export function MainPanel() {
     setOpenActivity((prev) => (prev === key ? null : key));
   }, []);
 
-  const scrollConvToBottom = useCallback(() => {
+  const pinConvBottom = useCallback(() => {
     const el = convRef.current;
     if (!el) return;
+    autoScrollGuardRef.current = performance.now() + 180;
     const prev = el.style.scrollBehavior;
     el.style.scrollBehavior = 'auto';
     el.scrollTop = el.scrollHeight;
     el.style.scrollBehavior = prev;
+  }, []);
+
+  // 立即落底 + 下一帧再落一次（Markdown/字体/图片布局稳定后仍停在真正的底部）
+  const scrollConvToBottom = useCallback(() => {
+    pinConvBottom();
+    if (pinRafRef.current) cancelAnimationFrame(pinRafRef.current);
+    pinRafRef.current = requestAnimationFrame(() => {
+      pinRafRef.current = 0;
+      if (followRef.current) pinConvBottom();
+    });
+  }, [pinConvBottom]);
+
+  useEffect(() => () => {
+    if (pinRafRef.current) cancelAnimationFrame(pinRafRef.current);
   }, []);
 
   // 会话切换：重置为跟随底部并立刻落底
@@ -1315,19 +1335,28 @@ export function MainPanel() {
     autoOpenedRef.current = null;
     setOpenActivity(null);
     scrollConvToBottom();
-    const raf = requestAnimationFrame(() => scrollConvToBottom());
+    const raf = requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (followRef.current) scrollConvToBottom();
+    }));
     return () => cancelAnimationFrame(raf);
   }, [session.id, scrollConvToBottom]);
 
-  // 贴底跟随：用户手动上滚则暂停，滚回底部自动恢复；内容/展开高度变化都跟随
+  // 贴底跟随：用户手动上滚则暂停，滚回底部自动恢复；内容/展开/窗口高度变化都跟随
   useEffect(() => {
     const el = convRef.current;
     if (!el) return;
     const onScroll = () => {
+      // 程序触发的贴底滚动或伴随内容增长的布局滚动不算用户上滚
+      if (performance.now() < autoScrollGuardRef.current) return;
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
       followRef.current = dist <= 28;
     };
+    const releaseGuard = () => { autoScrollGuardRef.current = 0; };
     el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', releaseGuard, { passive: true });
+    el.addEventListener('touchmove', releaseGuard, { passive: true });
+    el.addEventListener('pointerdown', releaseGuard, { passive: true });
+    el.addEventListener('keydown', releaseGuard);
     const inner = el.querySelector('.conv-inner');
     const ro = new ResizeObserver(() => {
       if (followRef.current) scrollConvToBottom();
@@ -1336,9 +1365,37 @@ export function MainPanel() {
     ro.observe(el);
     return () => {
       el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', releaseGuard);
+      el.removeEventListener('touchmove', releaseGuard);
+      el.removeEventListener('pointerdown', releaseGuard);
+      el.removeEventListener('keydown', releaseGuard);
       ro.disconnect();
     };
   }, [session.id, scrollConvToBottom]);
+
+  // 把悬浮输入坞的实际高度同步给对话流底部安全区；输入框拉高/收起附件时贴底状态同步跟上
+  useEffect(() => {
+    const el = convRef.current;
+    const main = el?.closest('.main') as HTMLElement | null;
+    const wrap = main?.querySelector('.composer-wrap') as HTMLElement | null;
+    if (!el || !main || !wrap) return;
+    const syncDock = () => {
+      const h = Math.ceil(wrap.getBoundingClientRect().height);
+      if (h > 0 && main.style.getPropertyValue('--conv-dock-h') !== `${h}px`) {
+        main.style.setProperty('--conv-dock-h', `${h}px`);
+      }
+      if (followRef.current) {
+        requestAnimationFrame(() => { if (followRef.current) pinConvBottom(); });
+      }
+    };
+    syncDock();
+    const ro = new ResizeObserver(syncDock);
+    ro.observe(wrap);
+    return () => {
+      ro.disconnect();
+      main.style.removeProperty('--conv-dock-h');
+    };
+  }, [session.id, pinConvBottom]);
 
   // 发送新消息时强制回到底部继续跟随
   useEffect(() => {
@@ -1373,12 +1430,14 @@ export function MainPanel() {
   const lastAsstId = [...session.messages].reverse().find((m) => m.role === 'assistant')?.id;
 
   if (xiaofangOpen) return <XiaofangPanel />;
+  if (activePanel === 'team') return <TeamHub />;
 
   return (
     <main className="main" data-ui="main" onDragOver={(e) => { e.preventDefault(); if (!dragging) setDragging(true); }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }} onDrop={(e) => void drop(e)}>
       {dragging && <div className="drop-veil">松开鼠标加入附件</div>}
       <DotField />
-      <div className="conv" ref={convRef} data-ui="conv">
+      <div className="conv-clip" data-ui="conv-clip">
+      <div className="conv" ref={convRef} data-ui="conv" data-select-scope="chat" data-scope-name="对话内容">
         <div className="conv-inner" key={session.id} data-ui="conv-inner">
           {session.contextSummary && (
             <div className={`ctx-summary-card ${ctxCardOpen ? 'open' : ''}`} data-ui="ctx-summary-card">
@@ -1422,6 +1481,7 @@ export function MainPanel() {
           ))}
           {sessionAsks.map((a) => <AskCard key={a.id} ask={a} />)}
         </div>
+      </div>
       </div>
       <Composer />
       {settings.cheapMode && <div className="chip warn" style={{ position: 'absolute', right: 12, top: 50, zIndex: 5 }}>省钱模式：强制工具链</div>}

@@ -1,6 +1,6 @@
 [package]
 name = "fangcode"
-version = "2.0.0"
+version = "2.0.5"
 description = "FangCode · 小方工作室 AI Agent 运行时"
 edition = "2021"
 
@@ -24,5 +24,8 @@ fangcode-core = { path = "fangcode-core" }
 opt-level = "s"
 lto = true
 strip = true
+
+
+
 
 

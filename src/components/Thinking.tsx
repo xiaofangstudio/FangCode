@@ -256,6 +256,8 @@ function ThinkBody({ text, className = 'cx-body', followBottom = true }: { text:
     <div
       ref={ref}
       className={className}
+      data-select-scope="thinking"
+      data-scope-name="思考过程"
       onScroll={(e) => {
         const el = e.currentTarget;
         followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 22;

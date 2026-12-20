@@ -210,6 +210,12 @@ export interface Settings {
   personaStrength: 'light' | 'medium' | 'strong';
   personaVendor: string;
   personaImport: { name: string; avatar?: string; persona: string } | null;
+  /** 小方怎么称呼用户，默认「老大」 */
+  userAddress?: string;
+  /** 小方的内置人格：lively / warm / cool / cheeky / custom */
+  xiaofangPersona?: string;
+  /** 自定义小方人格提示词（xiaofangPersona=custom 时生效） */
+  xiaofangPersonaPrompt?: string;
   cheapMode: boolean;
   heatmapGranularity: 'day' | 'week' | 'month';
   voiceLocalOnly: boolean;
@@ -223,10 +229,11 @@ export interface Settings {
   promptDir?: string;
   /** 默认工作区：产物默认写入这里，手动切换工作区后以当前选中工作区为准 */
   defaultWorkspace?: string;
-  /** 手机端远程连接：Cloudflare 中继地址、配对房间码（对话始终保存在本机） */
+  /** 手机端远程连接：固定 Cloudflare 中继 + 配对房间码 + 一次性配对凭据（对话始终保存在本机） */
   remoteEnabled?: boolean;
   remoteUrl?: string;
   remoteRoom?: string;
+  remoteToken?: string;
 }
 
 export interface QueueTask {

@@ -6,15 +6,31 @@ import { switchModel } from '../core/models';
 import { useWorkspace } from '../core/workspace';
 import { useXiaofang, parseXfTasks as parseTasks } from '../core/xiaofang';
 import { useTeam } from '../core/team';
-import { MemberAvatarView, TeamManager } from './TeamManager';
+import { MemberAvatarView, TeamIconView, TeamManager } from './TeamManager';
 import { TeamActivity, TeamAssignDialog } from './TeamActivity';
 import { hasVoice, startBestVoice, type VoiceStop } from '../core/voice';
 import { anchorFromTextarea, composeDictation, joinSpoken, type CaretRange, type DictationAnchor } from '../core/dictation';
 import { DotField } from './DotField';
 import { Icon } from './Icon';
+import { SKILLS } from '../core/skills';
+import { resolveSkills } from '../core/engine';
 
 export { XIAOFANG_PERSONA } from '../core/xiaofang';
 type XfPhase = 'idle' | 'thinking' | 'replying' | 'typing' | 'sleeping' | 'happy';
+
+type PickerKind = 'member' | 'skill';
+interface PickerState { kind: PickerKind; query: string; start: number; end: number; index: number }
+
+const SKILL_CAT_LABEL: Record<string, string> = { code: '代码', writing: '写作', life: '生活', motion: '动效' };
+
+/** 识别光标前最后一个 @ 或 / 触发词（必须在开头或空白/左括号后，避免误伤路径和邮箱） */
+function triggerAt(value: string, caret: number): { kind: PickerKind; query: string; start: number; end: number } | null {
+  const before = value.slice(0, Math.max(0, caret));
+  const m = before.match(/(?:^|[\s(（])([@/])([^\s@/]{0,24})$/);
+  if (!m) return null;
+  const query = m[2];
+  return { kind: m[1] === '@' ? 'member' : 'skill', query, start: before.length - query.length - 1, end: before.length };
+}
 
 /** 纯 CSS/HTML 小方：按官方头像画法——纯亮青蓝 #00D0F8 方块 + 靠上的两只黑色胶囊竖眼，无渐变无高光；眨眼交给 CSS 定时 */
 export function XiaoFangChar({ phase, mini = false }: { phase: XfPhase; mini?: boolean }) {
@@ -59,8 +75,10 @@ function XiaoFangBadge({ id, stamped, small = false }: { id: string; stamped?: b
 }
 
 export function XiaofangPanel() {
-  const { msgs, busy, mode, dispatching, claimed, badgeId, toolNote, ctxMeta, sleeping } = useXiaofang();
+  const { msgs, busy, mode, dispatching, claimed, badgeId, toolNote, ctxMeta, sleeping, draft } = useXiaofang();
+  const setDraft = useXiaofang((s) => s.setDraft);
   const [input, setInput] = useState('');
+  const [picker, setPicker] = useState<PickerState | null>(null);
   const [claiming, setClaiming] = useState(false);
   const [foldOpen, setFoldOpen] = useState(true);
   const [teamOpen, setTeamOpen] = useState(false);
@@ -104,6 +122,42 @@ export function XiaofangPanel() {
     window.addEventListener('fc:xiaofang-prompt', onPrompt as EventListener);
     return () => window.removeEventListener('fc:xiaofang-prompt', onPrompt as EventListener);
   }, []);
+  // Agent Team 工作台 / 手机端等外部预填（如「@阿码 」）→ 填入并聚焦小方输入框
+  useEffect(() => {
+    if (!draft || !claimed) return;
+    useXiaofang.getState().wake();
+    setInput(draft);
+    setDraft('');
+    const pos = draft.length;
+    caretRef.current = { start: pos, end: pos };
+    const t = triggerAt(draft, pos);
+    setPicker(t ? { ...t, index: 0 } : null);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+      el.style.height = 'auto';
+      el.style.height = Math.min(132, Math.max(32, el.scrollHeight)) + 'px';
+    });
+  }, [draft, claimed, setDraft]);
+  useEffect(() => {
+    if (!claimed) return;
+    const onFocus = () => inputRef.current?.focus();
+    window.addEventListener('fc:composer-focus', onFocus);
+    return () => window.removeEventListener('fc:composer-focus', onFocus);
+  }, [claimed]);
+  // 点击 @ / 技能弹层外部时收起
+  useEffect(() => {
+    if (!picker) return;
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as Element | null;
+      if (el?.closest?.('.xf-picker, .xf-composer-box')) return;
+      setPicker(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [picker]);
   // 输入框单行居中、随内容增高（多行时封顶滚动）
   useEffect(() => {
     if (!claimed) return;
@@ -144,6 +198,86 @@ export function XiaofangPanel() {
     if (!el) return;
     const start = el.selectionStart ?? el.value.length;
     caretRef.current = { start, end: el.selectionEnd ?? start };
+  };
+  const resizeComposer = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(132, Math.max(32, el.scrollHeight)) + 'px';
+  };
+  const updatePickerFromInput = (el: HTMLTextAreaElement) => {
+    const t = triggerAt(el.value, el.selectionStart ?? el.value.length);
+    setPicker((prev) => {
+      if (!t) return null;
+      if (prev && prev.kind === t.kind && prev.start === t.start && prev.end === t.end && prev.query === t.query) return prev;
+      const sameQuery = !!prev && prev.kind === t.kind && prev.query === t.query;
+      return { ...t, index: sameQuery ? prev!.index : 0 };
+    });
+  };
+  const applyInput = (next: string, pos: number, keepPicker = false) => {
+    wake();
+    setInput(next);
+    caretRef.current = { start: pos, end: pos };
+    if (!keepPicker) setPicker(null);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+      el.style.height = 'auto';
+      el.style.height = Math.min(132, Math.max(32, el.scrollHeight)) + 'px';
+    });
+  };
+  const insertToken = (token: string) => {
+    if (!picker) return;
+    const before = input.slice(0, picker.start);
+    const after = input.slice(picker.end);
+    applyInput(`${before}${token}${after}`, before.length + token.length);
+  };
+  const openPicker = (kind: PickerKind) => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? input.length;
+    const end = el?.selectionEnd ?? start;
+    const ch = kind === 'member' ? '@' : '/';
+    const next = `${input.slice(0, start)}${ch}${input.slice(end)}`;
+    wake();
+    setInput(next);
+    caretRef.current = { start: start + 1, end: start + 1 };
+    setPicker({ kind, query: '', start, end: start + 1, index: 0 });
+    requestAnimationFrame(() => {
+      const n = inputRef.current;
+      if (!n) return;
+      n.focus();
+      n.setSelectionRange(start + 1, start + 1);
+      n.style.height = 'auto';
+      n.style.height = Math.min(132, Math.max(32, n.scrollHeight)) + 'px';
+    });
+  };
+  const q = picker?.query.trim().toLowerCase() ?? '';
+  const memberOptions = picker?.kind === 'member' && activeTeam
+    ? activeTeam.members.filter((m) => !q || `${m.name} ${m.role} ${m.skills.join(' ')}`.toLowerCase().includes(q))
+    : [];
+  const skillOptions = picker?.kind === 'skill'
+    ? SKILLS.filter((k) => !q || `${k.id} ${k.name} ${k.desc} ${k.category} ${(k.triggers ?? []).join(' ')}`.toLowerCase().includes(q))
+    : [];
+  const optionCount = picker?.kind === 'member' ? memberOptions.length : skillOptions.length;
+  const pickerIndex = picker ? Math.min(picker.index, Math.max(0, optionCount - 1)) : 0;
+  const pickCurrent = (idx = pickerIndex) => {
+    if (!picker) return;
+    if (picker.kind === 'member') {
+      const m = memberOptions[idx];
+      if (m) insertToken(`@${m.name} `);
+    } else {
+      const k = skillOptions[idx];
+      if (k) insertToken(`/${k.id} `);
+    }
+  };
+  const effectiveSkillIds = useMemo(() => resolveSkills(), [picker?.kind === 'skill' ? q : '', msgs.length]);
+  const mentionedNow = activeTeam ? activeTeam.members.filter((m) => m.name && input.includes(`@${m.name}`)) : [];
+  const skillsNow = SKILLS.filter((k) => new RegExp(`(^|\\s)/${k.id}(?=\\s|$)`).test(input));
+  const removeToken = (token: string) => {
+    const next = input.replace(token, '').replace(/[ \t]{2,}/g, ' ').replace(/^\s+/, '');
+    applyInput(next, Math.min(next.length, input.indexOf(token)));
   };
   const stopXfVoice = () => {
     // 软停：截断采集但保留 anchor，等最后一段 final 落进输入框
@@ -289,6 +423,7 @@ export function XiaofangPanel() {
     if (!text || busy) return;
     wake();
     if (listeningRef.current || voiceStopRef.current) cancelXfVoice();
+    setPicker(null);
     setInput('');
     caretRef.current = { start: 0, end: 0 };
     scrollBottom();
@@ -343,7 +478,7 @@ export function XiaofangPanel() {
           <div className="xf-hero">
             <div className="xf-hero-stage"><XiaoFangChar phase={phase} /></div>
             <div className="xf-hero-side">
-              <div className="xf-hero-name"><b>小方</b><span className="xf-hero-tag">{activeTeam ? `${activeTeam.emoji} ${activeTeam.name}` : '总控 Agent'}</span></div>
+              <div className="xf-hero-name"><b>小方</b><span className="xf-hero-tag">{activeTeam ? <><Icon name={activeTeam.icon} size={10} sw={1.7} />{activeTeam.name}</> : '总控 Agent'}</span></div>
               <div className="xf-hero-status">{statusText}</div>
               <XiaoFangBadge id={badgeId} small />
             </div>
@@ -366,10 +501,10 @@ export function XiaofangPanel() {
               {activeTeam && (
                 <div className="xf-card xft-bar" data-ui="team-bar">
                   <div className="xft-bar-top">
-                    <span className="xft-team-emoji" style={{ background: activeTeam.color }}>{activeTeam.emoji}</span>
+                    <span className="xft-team-icon" style={{ background: activeTeam.color }}><Icon name={activeTeam.icon} size={16} sw={1.7} /></span>
                     <div className="col xft-bar-info">
                       <select className="field xft-team-select" value={activeTeam.id} onChange={(e) => { wake(); setActiveTeam(e.target.value); }} data-ui="team-switch" data-tip="切换 Agent Team">
-                        {teams.map((t) => <option key={t.id} value={t.id}>{t.emoji} {t.name}（{t.members.length} 人）</option>)}
+                        {teams.map((t) => <option key={t.id} value={t.id}>{t.name}（{t.members.length} 人）</option>)}
                       </select>
                       <span className="faint ellipsis">{activeTeam.description || '自定义团队'}</span>
                     </div>
@@ -401,6 +536,8 @@ export function XiaofangPanel() {
                 <div className="xf-stat"><b>{runningCount}</b><span>运行中</span></div>
               </div>
               <div className="xf-quick-links">
+                <button className="xf-quick" onClick={() => { useApp.getState().setXiaofangOpen(false); useApp.getState().setPanel('team'); useApp.getState().setLayout({ leftVisible: false }); }} data-ui="xf-quick-team"><Icon name="briefcase" size={12} />Agent Team 工作台</button>
+                <button className="xf-quick" onClick={() => window.dispatchEvent(new Event('fc:open-remote'))} data-ui="xf-quick-remote"><Icon name="smartphone" size={12} />手机配对</button>
                 <button className="xf-quick" onClick={() => { useApp.getState().setPanel('studio'); useApp.getState().setLayout({ leftVisible: true }); }}><Icon name="palette" size={12} />创作工作台</button>
                 <button className="xf-quick" onClick={() => { useApp.getState().setPanel('a2a'); useApp.getState().setLayout({ leftVisible: true }); }}><Icon name="globe" size={12} />A2A 协作</button>
                 <button className="xf-quick" onClick={() => { useApp.getState().setPanel('git'); useApp.getState().setLayout({ leftVisible: true }); }}><Icon name="git-branch" size={12} />Git</button>
@@ -424,7 +561,7 @@ export function XiaofangPanel() {
 
           {activeTeam && <TeamActivity teamId={activeTeam.id} />}
 
-          <div className="xf-msgs">
+          <div className="xf-msgs" data-select-scope="chat" data-scope-name="对话内容">
             {ctxMeta.summary && (
               <div className={`xf-ctx-card ${ctxOpen ? 'open' : ''}`} data-ui="xf-ctx-summary">
                 <button className="xf-ctx-head" onClick={() => { wake(); setCtxOpen((o) => !o); }}>
@@ -447,7 +584,7 @@ export function XiaofangPanel() {
             {msgs.map((m) => (
               <div key={m.id} className={`xf-msg ${m.role}`}>
                 {m.role === 'assistant' && <div className="xf-msg-av"><XiaoFangChar phase={busy && m.id === msgs[msgs.length - 1]?.id ? phase : 'idle'} mini /></div>}
-                <div className="xf-bubble">{m.content || (busy ? '…' : '')}</div>
+                <div className="xf-bubble" data-select-scope="message" data-scope-name="消息内容">{m.content || (busy ? '…' : '')}</div>
               </div>
             ))}
           </div>
@@ -463,63 +600,146 @@ export function XiaofangPanel() {
       </div>
 
       <div className="xf-composer-dock">
-        <div className={`xf-composer-box ${listening ? 'voice-on' : ''}`} data-ui="xf-composer">
-          <div className="xf-mini-wrap" data-tip={statusText}>
-            <XiaoFangChar phase={phase} mini />
-          </div>
-          <div className="xf-composer">
-            <textarea ref={inputRef} className="field" rows={1} placeholder={listening ? '正在听写…再点麦克风或松开空格结束' : '告诉小方你要做什么…'} value={input}
-              onChange={(e) => { wake(); setInput(e.target.value); const s = e.target.selectionStart ?? e.target.value.length; const t = e.target.selectionEnd ?? s; caretRef.current = { start: s, end: t }; }}
-              onFocus={wake}
-              onSelect={rememberCaret}
-              onKeyUp={(e) => {
-                if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
-                  if (holdActiveRef.current) {
+        <div className="xf-compose-wrap">
+          {picker && (
+            <div className="xf-picker" data-ui="xf-picker" role="listbox" onMouseDown={(e) => e.preventDefault()}>
+              <div className="xf-picker-head">
+                <div className="xf-picker-title">
+                  <span className={`xf-picker-badge ${picker.kind}`}><Icon name={picker.kind === 'member' ? 'at-sign' : 'slash'} size={12} /></span>
+                  <b>{picker.kind === 'member' ? '点名团队成员' : '调用技能'}</b>
+                  <span>{picker.kind === 'member' ? (activeTeam ? `${activeTeam.name} · ${activeTeam.members.length} 人` : '当前团队') : `已装 ${SKILLS.length} 个技能`}</span>
+                </div>
+                <em>{picker.query ? `筛选「${picker.query}」` : '↑↓ 选择 · Enter 确认 · Esc 关闭'}</em>
+              </div>
+              <div className="xf-picker-list">
+                {picker.kind === 'member' ? (
+                  memberOptions.length ? memberOptions.map((m, i) => (
+                    <button key={m.id} type="button" role="option" aria-selected={i === pickerIndex} className={`xf-picker-item ${i === pickerIndex ? 'active' : ''}`} data-ui="xf-picker-member" onMouseMove={() => { if (pickerIndex !== i) setPicker((p) => p ? { ...p, index: i } : p); }} onClick={() => pickCurrent(i)}>
+                      <MemberAvatarView avatar={m.avatar} size={28} />
+                      <span className="xf-picker-main">
+                        <span className="xf-picker-name"><b>@{m.name}</b><em>{m.role || '成员'}</em></span>
+                        <span className="xf-picker-sub">{m.skills.length ? m.skills.join(' · ') : '通用'}{m.model ? ` · ${m.model}` : ''}</span>
+                      </span>
+                      <span className="xf-picker-pick">点名 <Icon name="arrow-right" size={11} /></span>
+                    </button>
+                  )) : (
+                    <div className="xf-picker-empty" data-ui="xf-picker-empty">
+                      <Icon name="agents" size={18} />
+                      <b>{activeTeam?.members.length ? `没有匹配「${picker.query}」的成员` : '当前团队还没有成员'}</b>
+                      <span>可以直接继续打字，或去 Agent Team 工作台招人。</span>
+                    </div>
+                  )
+                ) : (
+                  skillOptions.length ? skillOptions.map((k, i) => {
+                    const active = effectiveSkillIds.has(k.id);
+                    return (
+                      <button key={k.id} type="button" role="option" aria-selected={i === pickerIndex} className={`xf-picker-item skill ${i === pickerIndex ? 'active' : ''}`} data-ui="xf-picker-skill" onMouseMove={() => { if (pickerIndex !== i) setPicker((p) => p ? { ...p, index: i } : p); }} onClick={() => pickCurrent(i)}>
+                        <span className="xf-picker-badge skill"><Icon name="slash" size={13} /></span>
+                        <span className="xf-picker-main">
+                          <span className="xf-picker-name"><b>{k.name}</b><em className="xf-picker-id">/{k.id}</em><em className="xf-picker-cat">{SKILL_CAT_LABEL[k.category] || k.category}</em>{!k.defaultOn && <em className="xf-picker-cat off">按需启用</em>}{active && <em className="xf-picker-cat on">已启用</em>}</span>
+                          <span className="xf-picker-sub">{k.desc}</span>
+                        </span>
+                        <span className="xf-picker-pick">调用 <Icon name="arrow-right" size={11} /></span>
+                      </button>
+                    );
+                  }) : (
+                    <div className="xf-picker-empty" data-ui="xf-picker-empty">
+                      <Icon name="skills" size={18} />
+                      <b>没有匹配「{picker.query}」的技能</b>
+                      <span>试试技能名、id 或用途关键词；也可以去技能面板查看更多说明。</span>
+                    </div>
+                  )
+                )}
+              </div>
+              <div className="xf-picker-foot">
+                <span>{picker.kind === 'member' ? '插入 @姓名，可与多个成员一起点名；发送时强制派活。' : '插入 /技能id，发送时把技能说明注入小方本轮系统提示词。'}</span>
+                {picker.kind === 'member' && (
+                  <button type="button" className="btn small ghost" onMouseDown={(e) => e.preventDefault()} onClick={() => { setPicker(null); try { sessionStorage.setItem('fc:team:manage', '1'); } catch { /* ignore */ } useApp.getState().setXiaofangOpen(false); useApp.getState().setPanel('team'); useApp.getState().setLayout({ leftVisible: false }); }}><Icon name="briefcase" size={11} />管理团队</button>
+                )}
+              </div>
+            </div>
+          )}
+          {(mentionedNow.length > 0 || skillsNow.length > 0) && (
+            <div className="xf-token-row" data-ui="xf-token-row">
+              {mentionedNow.map((m) => (
+                <button key={`m-${m.id}`} type="button" className="xf-token member" onClick={() => removeToken(`@${m.name}`)} data-tip="点击移除点名" data-ui="xf-token-member">
+                  <MemberAvatarView avatar={m.avatar} size={15} /><span>@{m.name}</span><Icon name="x" size={10} />
+                </button>
+              ))}
+              {skillsNow.map((k) => (
+                <button key={`s-${k.id}`} type="button" className="xf-token skill" onClick={() => removeToken(`/${k.id}`)} data-tip="点击移除技能" data-ui="xf-token-skill">
+                  <Icon name="slash" size={11} /><span>{k.name}</span><Icon name="x" size={10} />
+                </button>
+              ))}
+              <span className="xf-token-tip">发送时按点名派活并注入技能</span>
+            </div>
+          )}
+          <div className={`xf-composer-box ${listening ? 'voice-on' : ''}`} data-ui="xf-composer">
+            <div className="xf-mini-wrap" data-tip={statusText}>
+              <XiaoFangChar phase={phase} mini />
+            </div>
+            <div className="xf-composer">
+              <textarea ref={inputRef} className="field" rows={1} placeholder={listening ? '正在听写…再点麦克风或松开空格结束' : '告诉小方你要做什么… 打 @ 点名成员、/ 调用技能'} value={input}
+                onChange={(e) => { wake(); setInput(e.target.value); const s = e.target.selectionStart ?? e.target.value.length; const t = e.target.selectionEnd ?? s; caretRef.current = { start: s, end: t }; updatePickerFromInput(e.target); resizeComposer(); }}
+                onFocus={wake}
+                onSelect={rememberCaret}
+                onKeyUp={(e) => {
+                  if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
+                    if (holdActiveRef.current) {
+                      e.preventDefault();
+                      holdActiveRef.current = false;
+                      stopXfVoice();
+                      return;
+                    }
+                    if (holdTimerRef.current !== null) {
+                      window.clearTimeout(holdTimerRef.current);
+                      holdTimerRef.current = null;
+                      e.preventDefault();
+                      insertXfSpace(e.currentTarget);
+                      return;
+                    }
+                  }
+                  rememberCaret();
+                }}
+                onMouseUp={rememberCaret}
+                onBlur={() => {
+                  if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+                  if (holdActiveRef.current) { holdActiveRef.current = false; stopXfVoice(); }
+                  rememberCaret();
+                }}
+                onKeyDown={(e) => {
+                  if (picker && !e.nativeEvent.isComposing) {
+                    if (e.key === 'ArrowDown') { e.preventDefault(); if (optionCount > 0) setPicker((p) => p ? { ...p, index: (pickerIndex + 1) % optionCount } : p); return; }
+                    if (e.key === 'ArrowUp') { e.preventDefault(); if (optionCount > 0) setPicker((p) => p ? { ...p, index: (pickerIndex - 1 + optionCount) % optionCount } : p); return; }
+                    if ((e.key === 'Enter' || e.key === 'Tab') && optionCount > 0) { e.preventDefault(); pickCurrent(); return; }
+                    if (e.key === 'Escape') { e.preventDefault(); setPicker(null); return; }
+                  }
+                  if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
+                    // 长按空格说话：短按仍正常输入空格
+                    if (holdActiveRef.current) { e.preventDefault(); return; }
+                    if (listeningRef.current) return;
+                    if (e.repeat) { e.preventDefault(); return; }
                     e.preventDefault();
-                    holdActiveRef.current = false;
-                    stopXfVoice();
+                    if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+                    holdTimerRef.current = window.setTimeout(() => {
+                      holdTimerRef.current = null;
+                      holdActiveRef.current = true;
+                      void toggleXfVoice();
+                    }, 360);
                     return;
                   }
-                  if (holdTimerRef.current !== null) {
-                    window.clearTimeout(holdTimerRef.current);
-                    holdTimerRef.current = null;
-                    e.preventDefault();
-                    insertXfSpace(e.currentTarget);
-                    return;
-                  }
-                }
-                rememberCaret();
-              }}
-              onMouseUp={rememberCaret}
-              onBlur={() => {
-                if (holdTimerRef.current !== null) { window.clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
-                if (holdActiveRef.current) { holdActiveRef.current = false; stopXfVoice(); }
-                rememberCaret();
-              }}
-              onKeyDown={(e) => {
-                if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing) {
-                  // 长按空格说话：短按仍正常输入空格
-                  if (holdActiveRef.current) { e.preventDefault(); return; }
-                  if (listeningRef.current) return;
-                  if (e.repeat) { e.preventDefault(); return; }
-                  e.preventDefault();
-                  if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
-                  holdTimerRef.current = window.setTimeout(() => {
-                    holdTimerRef.current = null;
-                    holdActiveRef.current = true;
-                    void toggleXfVoice();
-                  }, 360);
-                  return;
-                }
-                if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); }
-              }} />
-            {listening && (
-              <span className="voice-live xf-voice-live" data-ui="xf-voice-live" aria-live="polite">
-                <span className="voice-bars" aria-hidden="true"><i /><i /><i /></span>听写中
-              </span>
-            )}
-            <button className={`btn small ghost voice-btn ${listening ? 'listening' : ''}`} style={listening ? { color: 'var(--signal)' } : undefined} onClick={() => void toggleXfVoice()} data-tip={listening ? '停止听写' : '语音输入'} data-ui="xf-voice-btn" aria-label={listening ? '停止听写' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={13} /></button>
-            <button className={`btn small ${busy ? 'danger' : 'primary'}`} disabled={!busy && !input.trim()} onClick={() => busy ? useXiaofang.getState().stop() : void send()} data-tip={busy ? '停止生成' : '发送'} data-ui="xf-send-btn" aria-label={busy ? '停止' : '发送'}><Icon name={busy ? 'stop' : 'arrow-right'} size={13} /></button>
+                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!picker) void send(); }
+                }} />
+              {listening && (
+                <span className="voice-live xf-voice-live" data-ui="xf-voice-live" aria-live="polite">
+                  <span className="voice-bars" aria-hidden="true"><i /><i /><i /></span>听写中
+                </span>
+              )}
+              <button type="button" className="btn small ghost xf-char-btn" onClick={() => openPicker('member')} data-tip="点名团队成员（@）" data-ui="xf-at-btn" aria-label="点名团队成员"><Icon name="at-sign" size={14} /></button>
+              <button type="button" className="btn small ghost xf-char-btn" onClick={() => openPicker('skill')} data-tip="调用技能（/）" data-ui="xf-skill-btn" aria-label="调用技能"><Icon name="slash" size={14} /></button>
+              <button type="button" className={`btn small ghost voice-btn ${listening ? 'listening' : ''}`} style={listening ? { color: 'var(--signal)' } : undefined} onClick={() => void toggleXfVoice()} data-tip={listening ? '停止听写' : '语音输入'} data-ui="xf-voice-btn" aria-label={listening ? '停止听写' : '语音输入'} aria-pressed={listening}><Icon name="mic" size={13} /></button>
+              <button type="button" className={`btn small ${busy ? 'danger' : 'primary'}`} disabled={!busy && !input.trim()} onClick={() => busy ? useXiaofang.getState().stop() : void send()} data-tip={busy ? '停止生成' : '发送'} data-ui="xf-send-btn" aria-label={busy ? '停止' : '发送'}><Icon name={busy ? 'stop' : 'arrow-right'} size={13} /></button>
+            </div>
           </div>
         </div>
       </div>
